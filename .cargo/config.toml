@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+ar = "x86_64-w64-mingw32-ar"
+rustflags = ["-C", "target-cpu=znver5"]
+
+[env]
+CFLAGS_x86_64_pc_windows_gnu = "-march=znver5 -O3"
+CXXFLAGS_x86_64_pc_windows_gnu = "-march=znver5 -O3"
+BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu = "-D__AMXINTRIN_H -D__AMX_AVX512INTRIN_H -D__AMX_COMPLEXINTRIN_H -D__AMX_FP16INTRIN_H -D__AMXFP8INTRIN_H -D__AMXMOVRSINTRIN_H"

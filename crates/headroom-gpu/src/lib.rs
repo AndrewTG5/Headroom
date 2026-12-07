@@ -1,0 +1,240 @@
+pub mod frame;
+pub mod pipeline;
+
+pub use frame::*;
+pub use pipeline::*;
+
+use anyhow::Context;
+
+/// Creates a headless `GpuGradingEngine` for background export analysis or automated tests.
+/// Prefers DX12 on Windows 11 and Vulkan on Linux test hosts.
+pub async fn create_headless_engine() -> anyhow::Result<GpuGradingEngine> {
+    let backends = if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12
+    } else {
+        wgpu::Backends::VULKAN | wgpu::Backends::DX12
+    };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })
+        .await
+        .context("Failed to acquire high-performance GPU adapter")?;
+
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("headroom_headless_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..wgpu::Limits::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .context("Failed to request wgpu device")?;
+
+    Ok(GpuGradingEngine::new(device, queue, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use headroom_core::{
+        CubeLut, GradeParams, InputColorProfile, ResolvedColorProfile, linear_to_clog3, nits_to_pq,
+        pq_to_nits,
+    };
+
+    use super::*;
+
+    fn make_neutral_yuv422p10_frame(
+        width: u32,
+        height: u32,
+        top_half_cv01: f32,
+        bottom_half_cv01: f32,
+    ) -> DecodedYuvFrame {
+        let y_top = (64.0 + 876.0 * top_half_cv01).round().clamp(64.0, 940.0) as u16;
+        let y_bot = (64.0 + 876.0 * bottom_half_cv01).round().clamp(64.0, 940.0) as u16;
+        let cw = width / 2;
+
+        let mut y_u16 = Vec::with_capacity((width * height) as usize);
+        for row in 0..height {
+            let yv = if row < height / 2 { y_top } else { y_bot };
+            y_u16.extend(std::iter::repeat_n(yv, width as usize));
+        }
+        let u_u16 = vec![512_u16; (cw * height) as usize];
+        let v_u16 = vec![512_u16; (cw * height) as usize];
+
+        DecodedYuvFrame {
+            width,
+            height,
+            pts_sec: 0.0,
+            format: YuvPixelFormat::Yuv422P10Le,
+            full_range: false,
+            y_plane: bytemuck::cast_slice(&y_u16).to_vec(),
+            u_plane: bytemuck::cast_slice(&u_u16).to_vec(),
+            v_plane: bytemuck::cast_slice(&v_u16).to_vec(),
+        }
+    }
+
+    #[test]
+    fn gpu_hdr_pq_maxcll_histogram_and_p010_roundtrip() {
+        let mut engine = pollster::block_on(create_headless_engine()).expect("headless gpu");
+
+        // Top half = 1000 nits, bottom half = 203 nits -> exact MaxCLL = 1000, MaxFALL = 601.5
+        let pq_1000 = nits_to_pq(1000.0);
+        let pq_203 = nits_to_pq(203.0);
+        let frame = make_neutral_yuv422p10_frame(64, 64, pq_1000, pq_203);
+        engine.upload_frame(&frame);
+
+        let params = GradeParams::default();
+        let mut enc = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        engine
+            .encode_grade_pass(&mut enc, &params, ResolvedColorProfile::HdrPqBt2020, false)
+            .unwrap();
+        engine.encode_scopes_and_light_levels(&mut enc, 1).unwrap();
+        let expected_p010_bytes = engine.encode_pack_p010(&mut enc, 0).unwrap();
+        engine.queue.submit([enc.finish()]);
+
+        let snap = engine.read_scope_snapshot().expect("read scopes");
+        assert!(
+            (snap.frame_peak_nits - 1000.0).abs() < 6.0,
+            "Expected ~1000 nits MaxCLL, got {}",
+            snap.frame_peak_nits
+        );
+        assert!(
+            (snap.frame_avg_nits - 601.5).abs() < 5.0,
+            "Expected ~601.5 nits FALL, got {}",
+            snap.frame_avg_nits
+        );
+
+        let bin_1000 = (pq_1000 * 255.0).round() as usize;
+        let bin_203 = (pq_203 * 255.0).round() as usize;
+        let count_1000: u32 = snap.luma_bins[bin_1000.saturating_sub(1)..=(bin_1000 + 1).min(255)]
+            .iter()
+            .sum();
+        let count_203: u32 = snap.luma_bins[bin_203.saturating_sub(1)..=(bin_203 + 1).min(255)]
+            .iter()
+            .sum();
+        assert_eq!(count_1000, 64 * 32);
+        assert_eq!(count_203, 64 * 32);
+
+        // Verify packed P010LE output decodes back to 1000 nits (top) and 203 nits (bottom)
+        let mut p010_raw = Vec::new();
+        engine
+            .read_packed_p010_into(0, |bytes| {
+                p010_raw.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(p010_raw.len(), expected_p010_bytes);
+        let words16: &[u16] = bytemuck::cast_slice(&p010_raw);
+        let y_top_code10 = (words16[0] >> 6) as f32;
+        let y_top_pq = (y_top_code10 - 64.0) / 876.0;
+        let recovered_top_nits = pq_to_nits(y_top_pq);
+        assert!(
+            (recovered_top_nits - 1000.0).abs() < 8.0,
+            "Recovered P010 top nits mismatch: {recovered_top_nits}"
+        );
+    }
+
+    #[test]
+    fn clog3_stays_flat_until_cube_lut_applied() {
+        let mut engine = pollster::block_on(create_headless_engine()).expect("headless gpu");
+
+        // Bright C-Log 3 highlight reflection (x = 4.0 -> ~800 nits after LUT, but <= 203 nits when un-LUT'd)
+        let clog_cv = linear_to_clog3(4.0);
+        let frame = make_neutral_yuv422p10_frame(32, 32, clog_cv, clog_cv);
+        engine.upload_frame(&frame);
+
+        let mut params = GradeParams {
+            input_profile: InputColorProfile::CLog3CinemaGamut,
+            ..Default::default()
+        };
+
+        // 1. Without LUT: must remain in flat SDR diffuse range (<= 203 nits)
+        let mut enc = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        engine
+            .encode_grade_pass(
+                &mut enc,
+                &params,
+                ResolvedColorProfile::CLog3CinemaGamut,
+                false,
+            )
+            .unwrap();
+        engine.encode_light_level_reduction_only(&mut enc).unwrap();
+        engine.queue.submit([enc.finish()]);
+        let (unlut_peak, _) = engine.read_frame_light_levels().unwrap();
+        assert!(
+            unlut_peak <= 203.5,
+            "Un-LUT'd C-Log 3 must stay flat (<= 203 nits), got {unlut_peak}"
+        );
+
+        // 2. Load a synthetic C-Log 3 -> PQ .cube LUT mapping 18% grey -> 36 nits, 4.0 -> 800 nits
+        let n = 17_u32;
+        let mut table_rgba = Vec::with_capacity((n as usize).pow(3));
+        for bi in 0..n {
+            let b_cv = bi as f32 / (n - 1) as f32;
+            let b_pq = nits_to_pq((headroom_core::clog3_to_linear(b_cv).max(0.0)) * 200.0);
+            for gi in 0..n {
+                let g_cv = gi as f32 / (n - 1) as f32;
+                let g_pq = nits_to_pq((headroom_core::clog3_to_linear(g_cv).max(0.0)) * 200.0);
+                for ri in 0..n {
+                    let r_cv = ri as f32 / (n - 1) as f32;
+                    let r_pq = nits_to_pq((headroom_core::clog3_to_linear(r_cv).max(0.0)) * 200.0);
+                    table_rgba.push([r_pq, g_pq, b_pq, 1.0]);
+                }
+            }
+        }
+        let lut = CubeLut {
+            title: Some("Test CLog3->PQ".into()),
+            size: n,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            table_rgba,
+        };
+        engine.set_lut(Some(&lut));
+        params.lut_path = Some(PathBuf::from("test_clog3_to_pq.cube"));
+
+        let mut enc2 = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        engine
+            .encode_grade_pass(
+                &mut enc2,
+                &params,
+                ResolvedColorProfile::CLog3CinemaGamut,
+                false,
+            )
+            .unwrap();
+        engine.encode_light_level_reduction_only(&mut enc2).unwrap();
+        engine.queue.submit([enc2.finish()]);
+        let (lut_peak, _) = engine.read_frame_light_levels().unwrap();
+        assert!(
+            (lut_peak - 800.0).abs() < 25.0,
+            "Expected ~800 nits after C-Log 3 -> PQ LUT, got {lut_peak}"
+        );
+    }
+
+    #[test]
+    fn present_wgsl_compiles_for_rgba16float_scrgb_swapchain() {
+        let headless = pollster::block_on(create_headless_engine()).expect("headless gpu");
+        let _windowed = GpuGradingEngine::new(
+            headless.device,
+            headless.queue,
+            Some(wgpu::TextureFormat::Rgba16Float),
+        );
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "headroom-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+headroom-core = { path = "../headroom-core" }
+headroom-gpu = { path = "../headroom-gpu" }
+anyhow.workspace = true
+bytemuck.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+ffmpeg-next.workspace = true
+cpal.workspace = true
+pollster = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

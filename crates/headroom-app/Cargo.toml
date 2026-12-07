@@ -1,0 +1,30 @@
+[package]
+name = "headroom-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "headroom"
+path = "src/main.rs"
+
+[dependencies]
+headroom-core = { path = "../headroom-core" }
+headroom-gpu = { path = "../headroom-gpu" }
+headroom-media = { path = "../headroom-media" }
+anyhow.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+rfd.workspace = true
+pollster = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,508 @@
+use std::path::{Path, PathBuf};
+
+use headroom_core::{
+    ClipEditState, CubeLut, DEFAULT_EXPORT_DIR, GradeParams, Hdr10Measurement,
+    MasteringDisplayPreset,
+};
+use headroom_gpu::{GpuGradingEngine, ScopeSnapshot};
+use headroom_media::{
+    BatchExportManager, ExportProgressEvent, ExportTask, InteractivePlayer, MediaClipInfo,
+    PlayerCommand, probe_media_clip,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub export_dir: PathBuf,
+    pub mastering_display: MasteringDisplayPreset,
+    pub fast_sampled_maxcll: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            export_dir: PathBuf::from(DEFAULT_EXPORT_DIR),
+            mastering_display: MasteringDisplayPreset::default(),
+            fast_sampled_maxcll: false,
+        }
+    }
+}
+
+impl AppSettings {
+    fn config_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Headroom").join("settings.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(p) = Self::config_path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Some(p) = Self::config_path() {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(self) {
+                let _ = std::fs::write(p, json);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum ClipExportState {
+    #[default]
+    Idle,
+    Queued,
+    Done(PathBuf),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipEntry {
+    pub info: MediaClipInfo,
+    pub edit: ClipEditState,
+    pub selected: bool,
+    pub export_state: ClipExportState,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActiveExportBanner {
+    pub running: bool,
+    pub queue_index: usize,
+    pub queue_total: usize,
+    pub clip_name: String,
+    pub phase: String,
+    pub fraction: f32,
+    pub fps: f32,
+}
+
+pub struct HeadroomState {
+    pub settings: AppSettings,
+    pub clips: Vec<ClipEntry>,
+    pub active_idx: Option<usize>,
+    pub clipboard_grade: Option<GradeParams>,
+
+    pub player: InteractivePlayer,
+    pub exporter: BatchExportManager,
+    pub export_banner: ActiveExportBanner,
+
+    pub playing: bool,
+    pub current_pts_sec: f64,
+    pub current_frame_full_range: bool,
+    pub has_uploaded_frame: bool,
+    pub needs_regrade: bool,
+
+    pub loaded_lut_cache: Option<(PathBuf, CubeLut)>,
+    pub scopes: ScopeSnapshot,
+
+    pub show_zebras: bool,
+    pub zebra_nits: f32,
+    pub status_message: Option<String>,
+}
+
+impl HeadroomState {
+    pub fn new() -> Self {
+        Self {
+            settings: AppSettings::load(),
+            clips: Vec::new(),
+            active_idx: None,
+            clipboard_grade: None,
+            player: InteractivePlayer::new(),
+            exporter: BatchExportManager::new(),
+            export_banner: ActiveExportBanner::default(),
+            playing: false,
+            current_pts_sec: 0.0,
+            current_frame_full_range: false,
+            has_uploaded_frame: false,
+            needs_regrade: false,
+            loaded_lut_cache: None,
+            scopes: ScopeSnapshot::default(),
+            show_zebras: false,
+            zebra_nits: 1000.0,
+            status_message: None,
+        }
+    }
+
+    pub fn open_path(&mut self, path: &Path, gpu: &mut GpuGradingEngine) {
+        if path.is_dir() {
+            self.open_folder(path, gpu);
+        } else if is_cube_extension(path) {
+            self.apply_lut_to_active(Some(path.to_path_buf()), gpu);
+        } else if is_video_extension(path) {
+            self.load_clip_paths(vec![path.to_path_buf()], gpu);
+        }
+    }
+
+    pub fn open_folder(&mut self, dir: &Path, gpu: &mut GpuGradingEngine) {
+        let mut video_paths = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && is_video_extension(&p) {
+                    video_paths.push(p);
+                }
+            }
+        }
+        video_paths.sort();
+        if video_paths.is_empty() {
+            self.status_message = Some(format!("No .MP4/.MOV clips found in {}", dir.display()));
+            return;
+        }
+        self.load_clip_paths(video_paths, gpu);
+    }
+
+    pub fn load_clip_paths(&mut self, paths: Vec<PathBuf>, gpu: &mut GpuGradingEngine) {
+        let mut loaded = Vec::with_capacity(paths.len());
+        for p in paths {
+            match probe_media_clip(&p) {
+                Ok(info) => {
+                    loaded.push(ClipEntry {
+                        info,
+                        edit: ClipEditState::default(),
+                        selected: false,
+                        export_state: ClipExportState::Idle,
+                    });
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Skipped {}: {e}", p.display()));
+                }
+            }
+        }
+
+        if loaded.is_empty() {
+            return;
+        }
+
+        self.clips = loaded;
+        self.select_active_clip(0, gpu);
+    }
+
+    pub fn select_active_clip(&mut self, idx: usize, gpu: &mut GpuGradingEngine) {
+        if idx >= self.clips.len() {
+            return;
+        }
+        for (i, c) in self.clips.iter_mut().enumerate() {
+            if !c.selected {
+                c.selected = i == idx;
+            }
+        }
+        self.clips[idx].selected = true;
+        self.active_idx = Some(idx);
+        self.playing = false;
+        self.has_uploaded_frame = false;
+
+        let entry = &self.clips[idx];
+        let lut_path = entry.edit.grade.lut_path.clone();
+        let path = entry.info.path.clone();
+        let tin = entry.edit.trim_in_sec;
+        let tout = entry.edit.trim_out_sec;
+        self.current_pts_sec = tin.unwrap_or(0.0);
+
+        self.sync_gpu_lut(lut_path.as_deref(), gpu);
+        self.player.send(PlayerCommand::Open {
+            path,
+            trim_in_sec: tin,
+            trim_out_sec: tout,
+        });
+    }
+
+    pub fn sync_gpu_lut(&mut self, lut_path: Option<&Path>, gpu: &mut GpuGradingEngine) {
+        let Some(p) = lut_path else {
+            gpu.set_lut(None);
+            self.needs_regrade = true;
+            return;
+        };
+
+        if let Some((cached_p, cached_lut)) = &self.loaded_lut_cache
+            && cached_p == p
+        {
+            gpu.set_lut(Some(cached_lut));
+            self.needs_regrade = true;
+            return;
+        }
+
+        match CubeLut::from_file(p) {
+            Ok(lut) => {
+                gpu.set_lut(Some(&lut));
+                self.loaded_lut_cache = Some((p.to_path_buf(), lut));
+                self.needs_regrade = true;
+            }
+            Err(e) => {
+                gpu.set_lut(None);
+                self.status_message = Some(format!("Failed to load LUT: {e:#}"));
+            }
+        }
+    }
+
+    pub fn apply_lut_to_active(&mut self, lut_path: Option<PathBuf>, gpu: &mut GpuGradingEngine) {
+        if let Some(idx) = self.active_idx {
+            self.clips[idx].edit.grade.lut_path = lut_path.clone();
+            self.sync_gpu_lut(lut_path.as_deref(), gpu);
+        }
+    }
+
+    pub fn copy_active_grade(&mut self) {
+        if let Some(idx) = self.active_idx {
+            self.clipboard_grade = Some(self.clips[idx].edit.grade.clone());
+            self.status_message = Some(format!(
+                "Copied grade from {}",
+                self.clips[idx].info.file_name
+            ));
+        }
+    }
+
+    pub fn paste_grade_to_selected(&mut self, gpu: &mut GpuGradingEngine) {
+        let Some(grade) = self.clipboard_grade.clone() else {
+            return;
+        };
+        let mut count = 0usize;
+        for i in 0..self.clips.len() {
+            if self.clips[i].selected || Some(i) == self.active_idx {
+                self.clips[i].edit.grade = grade.clone();
+                count += 1;
+            }
+        }
+        if let Some(active) = self.active_idx {
+            let lut = self.clips[active].edit.grade.lut_path.clone();
+            self.sync_gpu_lut(lut.as_deref(), gpu);
+        }
+        self.needs_regrade = true;
+        self.status_message = Some(format!("Pasted grade to {count} clip(s)"));
+    }
+
+    pub fn toggle_play_pause(&mut self) {
+        if self.active_idx.is_none() {
+            return;
+        }
+        self.playing = !self.playing;
+        self.player.send(PlayerCommand::SetPlaying(self.playing));
+    }
+
+    pub fn seek_to(&mut self, pts_sec: f64) {
+        if let Some(idx) = self.active_idx {
+            let dur = self.clips[idx].info.duration_sec;
+            let clamped = pts_sec.clamp(0.0, dur.max(0.0));
+            self.current_pts_sec = clamped;
+            self.player.send(PlayerCommand::Seek(clamped));
+        }
+    }
+
+    pub fn enqueue_measure_active(&mut self) {
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        let entry = &self.clips[idx];
+        self.export_banner.running = true;
+        self.exporter.submit_batch(vec![ExportTask {
+            clip: entry.info.clone(),
+            edit: entry.edit.clone(),
+            export_dir: self.settings.export_dir.clone(),
+            mastering_display: self.settings.mastering_display,
+            fast_sampled_maxcll: self.settings.fast_sampled_maxcll,
+            measure_only: true,
+        }]);
+    }
+
+    pub fn enqueue_export_indices(&mut self, indices: Vec<usize>) {
+        let mut tasks = Vec::with_capacity(indices.len());
+        for &i in &indices {
+            if let Some(entry) = self.clips.get_mut(i) {
+                entry.export_state = ClipExportState::Queued;
+                tasks.push(ExportTask {
+                    clip: entry.info.clone(),
+                    edit: entry.edit.clone(),
+                    export_dir: self.settings.export_dir.clone(),
+                    mastering_display: self.settings.mastering_display,
+                    fast_sampled_maxcll: self.settings.fast_sampled_maxcll,
+                    measure_only: false,
+                });
+            }
+        }
+        if !tasks.is_empty() {
+            self.export_banner.running = true;
+            self.exporter.submit_batch(tasks);
+        }
+    }
+
+    pub fn selected_indices(&self) -> Vec<usize> {
+        let sel: Vec<usize> = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.selected.then_some(i))
+            .collect();
+        if sel.is_empty() {
+            self.active_idx.into_iter().collect()
+        } else {
+            sel
+        }
+    }
+
+    pub fn current_valid_measurement(&self, idx: usize) -> Option<Hdr10Measurement> {
+        let entry = self.clips.get(idx)?;
+        let cached = entry.edit.cached_hdr10?;
+        let has_trim = entry.edit.has_trim(entry.info.duration_sec);
+        let tin_ms =
+            has_trim.then(|| (entry.edit.trim_in_sec.unwrap_or(0.0) * 1000.0).round() as u64);
+        let tout_ms = has_trim.then(|| {
+            (entry.edit.trim_out_sec.unwrap_or(entry.info.duration_sec) * 1000.0).round() as u64
+        });
+        let expected_hash =
+            entry
+                .edit
+                .grade
+                .compute_state_hash(entry.info.detected_profile, tin_ms, tout_ms);
+        (cached.state_hash == expected_hash).then_some(cached)
+    }
+
+    /// Polls decoded video frames and background export events; updates GPU textures & scopes when needed.
+    pub fn tick(&mut self, gpu: &mut GpuGradingEngine) {
+        // 1. Poll background export/measurement worker
+        for evt in self.exporter.drain_events() {
+            match evt {
+                ExportProgressEvent::Started {
+                    clip_path,
+                    queue_index,
+                    queue_total,
+                    phase,
+                } => {
+                    self.export_banner = ActiveExportBanner {
+                        running: true,
+                        queue_index,
+                        queue_total,
+                        clip_name: clip_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        phase,
+                        fraction: 0.0,
+                        fps: 0.0,
+                    };
+                }
+                ExportProgressEvent::Progress {
+                    queue_index,
+                    queue_total,
+                    phase,
+                    fraction,
+                    fps,
+                    ..
+                } => {
+                    self.export_banner.running = true;
+                    self.export_banner.queue_index = queue_index;
+                    self.export_banner.queue_total = queue_total;
+                    self.export_banner.phase = phase;
+                    self.export_banner.fraction = fraction;
+                    self.export_banner.fps = fps;
+                }
+                ExportProgressEvent::Measured {
+                    clip_path,
+                    measurement,
+                } => {
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path) {
+                        c.edit.cached_hdr10 = Some(measurement);
+                        self.status_message = Some(format!(
+                            "{}: MaxCLL {} nits, MaxFALL {} nits",
+                            c.info.file_name, measurement.max_cll, measurement.max_fall
+                        ));
+                    }
+                }
+                ExportProgressEvent::ClipFinished {
+                    clip_path,
+                    output_path,
+                    measurement,
+                } => {
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path) {
+                        c.edit.cached_hdr10 = Some(measurement);
+                        c.export_state = ClipExportState::Done(output_path.clone());
+                        self.status_message = Some(format!(
+                            "Exported {} (MaxCLL {}, MaxFALL {})",
+                            output_path.display(),
+                            measurement.max_cll,
+                            measurement.max_fall
+                        ));
+                    }
+                }
+                ExportProgressEvent::ClipFailed { clip_path, error } => {
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path) {
+                        c.export_state = ClipExportState::Failed(error.clone());
+                    }
+                    self.status_message = Some(format!("Export failed: {error}"));
+                }
+                ExportProgressEvent::BatchIdle => {
+                    self.export_banner.running = false;
+                }
+            }
+        }
+
+        // 2. Poll live preview decoder
+        let (maybe_frame, ended_pts, maybe_err) = self.player.poll_latest();
+        if let Some(err) = maybe_err {
+            self.status_message = Some(err);
+        }
+        if let Some(end_t) = ended_pts {
+            self.playing = false;
+            self.current_pts_sec = end_t;
+        }
+        if let Some(frame) = maybe_frame {
+            self.current_pts_sec = frame.pts_sec;
+            self.current_frame_full_range = frame.full_range;
+            gpu.upload_frame(&frame);
+            self.has_uploaded_frame = true;
+            self.needs_regrade = true;
+        }
+
+        // 3. Re-run GPU grade + PQ histogram + frame light levels whenever frame or sliders changed
+        if self.has_uploaded_frame
+            && self.needs_regrade
+            && let Some(idx) = self.active_idx
+        {
+            let entry = &self.clips[idx];
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&egui_wgpu::wgpu::CommandEncoderDescriptor::default());
+            if gpu
+                .encode_grade_pass(
+                    &mut enc,
+                    &entry.edit.grade,
+                    entry.info.detected_profile,
+                    self.current_frame_full_range,
+                )
+                .is_ok()
+            {
+                let stride = if self.playing { 4 } else { 2 };
+                let _ = gpu.encode_scopes_and_light_levels(&mut enc, stride);
+                gpu.queue.submit([enc.finish()]);
+                if let Ok(snap) = gpu.read_scope_snapshot() {
+                    self.scopes = snap;
+                }
+            }
+            self.needs_regrade = false;
+        }
+    }
+}
+
+fn is_video_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mov" | "mkv" | "mxf" | "m4v"
+            )
+        })
+}
+
+fn is_cube_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cube"))
+}

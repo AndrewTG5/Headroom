@@ -1,0 +1,15 @@
+[package]
+name = "headroom-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+headroom-core = { path = "../headroom-core" }
+anyhow.workspace = true
+bytemuck.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"
