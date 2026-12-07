@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use headroom_core::{
     ClipEditState, CubeLut, DEFAULT_EXPORT_DIR, GradeParams, Hdr10Measurement,
-    MasteringDisplayPreset,
+    MasteringDisplayPreset, PeakRolloff,
 };
 use headroom_gpu::{GpuGradingEngine, ScopeSnapshot};
 use headroom_media::{
@@ -106,6 +106,9 @@ pub struct HeadroomState {
 
     pub show_zebras: bool,
     pub zebra_nits: f32,
+    pub bypass_pre_lut: bool,
+    pub bypass_lut: bool,
+    pub bypass_post_lut: bool,
     pub status_message: Option<String>,
 }
 
@@ -128,6 +131,9 @@ impl HeadroomState {
             scopes: ScopeSnapshot::default(),
             show_zebras: false,
             zebra_nits: 1000.0,
+            bypass_pre_lut: false,
+            bypass_lut: false,
+            bypass_post_lut: false,
             status_message: None,
         }
     }
@@ -460,20 +466,48 @@ impl HeadroomState {
             self.needs_regrade = true;
         }
 
-        // 3. Re-run GPU grade + PQ histogram + frame light levels whenever frame or sliders changed
+        // 3. Re-run GPU grade + PQ histogram + frame light levels whenever a new frame arrived
+        self.regrade_if_needed(gpu);
+    }
+
+    pub fn effective_preview_grade(&self, idx: usize) -> GradeParams {
+        let mut g = self.clips[idx].edit.grade.clone();
+        if self.bypass_pre_lut {
+            g.wb_temp = 0.0;
+            g.wb_tint = 0.0;
+            g.exposure_ev = 0.0;
+        }
+        if self.bypass_lut {
+            g.lut_path = None;
+            g.lut_strength = 0.0;
+        }
+        if self.bypass_post_lut {
+            g.contrast = 0.0;
+            g.highlights = 0.0;
+            g.shadows = 0.0;
+            g.blacks = 0.0;
+            g.vibrance = 0.0;
+            g.saturation = 0.0;
+            g.peak_rolloff = PeakRolloff::Off;
+        }
+        g
+    }
+
+    pub fn regrade_if_needed(&mut self, gpu: &mut GpuGradingEngine) {
         if self.has_uploaded_frame
             && self.needs_regrade
             && let Some(idx) = self.active_idx
         {
-            let entry = &self.clips[idx];
+            let effective_grade = self.effective_preview_grade(idx);
+            let detected = self.clips[idx].info.detected_profile;
             let mut enc = gpu
                 .device
                 .create_command_encoder(&egui_wgpu::wgpu::CommandEncoderDescriptor::default());
             if gpu
                 .encode_grade_pass(
                     &mut enc,
-                    &entry.edit.grade,
-                    entry.info.detected_profile,
+                    &effective_grade,
+                    detected,
                     self.current_frame_full_range,
                 )
                 .is_ok()

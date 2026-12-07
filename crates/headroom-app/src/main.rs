@@ -67,6 +67,9 @@ impl HeadroomApp {
             ndc_video_rect = ui::draw_ui(root_ui, state_ref, gpu_ref);
         });
 
+        // Apply any slider or hold-to-bypass changes immediately on this exact frame!
+        self.state.regrade_if_needed(&mut hdr.gpu);
+
         egui_state.handle_platform_output(&hdr.window, full_output.platform_output);
 
         let screen_desc = egui_wgpu::ScreenDescriptor {

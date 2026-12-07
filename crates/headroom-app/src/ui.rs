@@ -291,11 +291,21 @@ fn draw_right_grading_dock(
                 let detected = state.clips[active_idx].info.detected_profile;
                 let mut grade_changed = false;
                 let mut picked_new_lut: Option<Option<std::path::PathBuf>> = None;
+                let held_bypass_lut: bool;
+                let held_bypass_pre: bool;
+                let held_bypass_post: bool;
 
                 {
                     let grade = &mut state.clips[active_idx].edit.grade;
 
-                    ui.label(RichText::new("Color Space & LUT").strong());
+                    let lut_active = grade.lut_path.is_some() && grade.lut_strength > 1e-4;
+                    held_bypass_lut = section_header_with_bypass(
+                        ui,
+                        "Color Space & LUT",
+                        "hold_bypass_lut",
+                        lut_active,
+                        "Hold to temporarily bypass the .cube LUT",
+                    );
                     ui.add_space(2.0);
 
                     egui::ComboBox::from_label("Input Profile")
@@ -371,7 +381,16 @@ fn draw_right_grading_dock(
                     ui.separator();
 
                     // 3. Pre-LUT Scene-Linear Adjustments
-                    ui.label(RichText::new("Pre-LUT (Scene Linear)").strong());
+                    let pre_active = grade.wb_temp.abs() > 1e-4
+                        || grade.wb_tint.abs() > 1e-4
+                        || grade.exposure_ev.abs() > 1e-4;
+                    held_bypass_pre = section_header_with_bypass(
+                        ui,
+                        "Pre-LUT (Scene Linear)",
+                        "hold_bypass_pre",
+                        pre_active,
+                        "Hold to temporarily bypass Pre-LUT adjustments",
+                    );
                     ui.add_space(2.0);
                     grade_changed |= gradient_grade_slider(
                         ui,
@@ -407,7 +426,20 @@ fn draw_right_grading_dock(
                     ui.separator();
 
                     // 4. Post-LUT HDR BT.2020 Trim Adjustments
-                    ui.label(RichText::new("Post-LUT (HDR BT.2020)").strong());
+                    let post_active = grade.contrast.abs() > 1e-4
+                        || grade.highlights.abs() > 1e-4
+                        || grade.shadows.abs() > 1e-4
+                        || grade.blacks.abs() > 1e-4
+                        || grade.vibrance.abs() > 1e-4
+                        || grade.saturation.abs() > 1e-4
+                        || grade.peak_rolloff != PeakRolloff::Off;
+                    held_bypass_post = section_header_with_bypass(
+                        ui,
+                        "Post-LUT (HDR BT.2020)",
+                        "hold_bypass_post",
+                        post_active,
+                        "Hold to temporarily bypass Post-LUT adjustments",
+                    );
                     ui.add_space(2.0);
                     grade_changed |= gradient_grade_slider(
                         ui,
@@ -488,6 +520,16 @@ fn draw_right_grading_dock(
                                 }
                             }
                         });
+                }
+
+                let bypass_changed = state.bypass_lut != held_bypass_lut
+                    || state.bypass_pre_lut != held_bypass_pre
+                    || state.bypass_post_lut != held_bypass_post;
+                if bypass_changed {
+                    state.bypass_lut = held_bypass_lut;
+                    state.bypass_pre_lut = held_bypass_pre;
+                    state.bypass_post_lut = held_bypass_post;
+                    state.needs_regrade = true;
                 }
 
                 if let Some(new_lut) = picked_new_lut {
@@ -1035,6 +1077,43 @@ fn eval_stops(t: f32, stops: &[(f32, [u8; 3])]) -> Color32 {
     }
     let last = stops.last().unwrap().1;
     Color32::from_rgb(last[0], last[1], last[2])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn section_header_with_bypass(
+    ui: &mut egui::Ui,
+    title: &str,
+    id_salt: &str,
+    has_active_adjustments: bool,
+    tooltip: &str,
+) -> bool {
+    let mut is_held = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.push_id(id_salt, |ui| {
+                let text_col = if has_active_adjustments {
+                    Color32::from_gray(220)
+                } else {
+                    Color32::from_gray(125)
+                };
+                let btn = egui::Button::new(RichText::new("Hold Bypass").size(11.0).color(text_col))
+                    .small()
+                    .sense(Sense::click_and_drag());
+                let resp = ui.add(btn).on_hover_text(tooltip);
+                is_held = resp.is_pointer_button_down_on();
+                if is_held {
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.5, Color32::from_rgb(235, 180, 75)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            });
+        });
+    });
+    is_held
 }
 
 #[allow(clippy::too_many_arguments)]

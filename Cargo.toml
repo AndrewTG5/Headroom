@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/headroom-core",
-    "crates/headroom-gpu",
-    "crates/headroom-media",
-    "crates/headroom-app",
+  "crates/headroom-app",
+  "crates/headroom-core",
+  "crates/headroom-gpu",
+  "crates/headroom-media",
 ]
 
 [workspace.package]
@@ -14,29 +14,33 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
-thiserror = "2.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+cpal = "0.18.2"
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts", "bytemuck"] }
+egui-wgpu = { version = "0.38.0", default-features = false, features = ["winit"] }
+egui-winit = { version = "0.38.0", default-features = false, features = ["bytemuck", "clipboard"] }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+rfd = "0.18.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-bytemuck = { version = "1.25", features = ["derive"] }
+thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "dx12", "vulkan"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
-egui = { version = "0.38.0", default-features = false, features = ["bytemuck", "default_fonts"] }
-egui-wgpu = { version = "0.38.0", default-features = false, features = ["winit"] }
-egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "bytemuck"] }
-ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
-cpal = "0.18.2"
-rfd = "0.18.0"
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation",
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "std", "vulkan", "wgsl"] }
+windows-sys = {
+  version = "0.61.2",
+  features = [
     "Win32_Devices_Display",
+    "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Threading",
-] }
+  ]
+}
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
 opt-level = 3
 strip = "debuginfo"
+lto = "fat"
+panic = "abort"
+codegen-units = 1

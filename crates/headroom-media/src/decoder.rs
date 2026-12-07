@@ -99,6 +99,8 @@ pub struct HardwareVideoDecoder {
     hw_device_ctx: *mut ffmpeg::ffi::AVBufferRef,
     full_range: bool,
     fps: f64,
+    duration_sec: f64,
+    at_eof: bool,
 }
 
 unsafe impl Send for HardwareVideoDecoder {}
@@ -127,6 +129,13 @@ impl HardwareVideoDecoder {
         } else {
             30.0
         };
+        let duration_sec = if ictx.duration() > 0 {
+            ictx.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE)
+        } else if vstream.duration() > 0 {
+            vstream.duration() as f64 * video_tb_sec
+        } else {
+            0.0
+        };
 
         let mut vctx = ffmpeg::codec::context::Context::from_parameters(vstream.parameters())?;
         unsafe {
@@ -154,11 +163,21 @@ impl HardwareVideoDecoder {
             hw_device_ctx,
             full_range,
             fps,
+            duration_sec,
+            at_eof: false,
         })
     }
 
     pub fn fps(&self) -> f64 {
         self.fps
+    }
+
+    pub fn duration_sec(&self) -> f64 {
+        self.duration_sec
+    }
+
+    pub fn is_at_eof(&self) -> bool {
+        self.at_eof
     }
 
     pub fn full_range(&self) -> bool {
@@ -171,6 +190,7 @@ impl HardwareVideoDecoder {
         let ts_av = (clamped * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
         let _ = self.ictx.seek(ts_av, ..ts_av.saturating_add(1));
         self.video_dec.flush();
+        self.at_eof = false;
 
         let tolerance = (0.5 / self.fps.max(1.0)).max(0.002);
         let mut last_frame = None;
@@ -190,6 +210,7 @@ impl HardwareVideoDecoder {
         let ts_av = (clamped * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
         let _ = self.ictx.seek(ts_av, ..ts_av.saturating_add(1));
         self.video_dec.flush();
+        self.at_eof = false;
     }
 
     /// Decodes the next video frame in presentation order.
@@ -233,6 +254,7 @@ impl HardwareVideoDecoder {
             .map(Some);
         }
 
+        self.at_eof = true;
         Ok(None)
     }
 }
@@ -466,6 +488,8 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
     let audio = AudioPlaybackEngine::new();
     let mut decoder: Option<HardwareVideoDecoder> = None;
     let mut playing = false;
+    let mut reached_end = false;
+    let mut frames_since_play: u64 = 0;
     let mut current_pts = 0.0_f64;
     let mut trim_in_sec: Option<f64> = None;
     let mut trim_out_sec: Option<f64> = None;
@@ -498,6 +522,8 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                     trim_out_sec: tout,
                 } => {
                     playing = false;
+                    reached_end = false;
+                    frames_since_play = 0;
                     audio.set_playing(false);
                     trim_in_sec = tin;
                     trim_out_sec = tout;
@@ -527,15 +553,27 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                     }
                 }
                 PlayerCommand::Seek(t) => {
+                    reached_end = false;
                     pending_seek = Some(t);
                 }
                 PlayerCommand::SetPlaying(play) => {
                     playing = play;
                     if play {
-                        if let Some(tout) = trim_out_sec
-                            && current_pts + 0.02 >= tout
-                        {
-                            pending_seek = Some(trim_in_sec.unwrap_or(0.0));
+                        frames_since_play = 0;
+                        let start_t = trim_in_sec.unwrap_or(0.0);
+                        let needs_restart = if let Some(dec) = &decoder {
+                            let effective_end = trim_out_sec.unwrap_or_else(|| dec.duration_sec());
+                            let end_tol = (2.0 / dec.fps().max(1.0)).max(0.04);
+                            reached_end
+                                || dec.is_at_eof()
+                                || (effective_end > start_t + end_tol
+                                    && current_pts + end_tol >= effective_end)
+                        } else {
+                            false
+                        };
+                        if needs_restart {
+                            reached_end = false;
+                            pending_seek = Some(start_t);
                         }
                         audio.set_playing(true);
                         wall_start = Instant::now();
@@ -546,6 +584,7 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                 }
                 PlayerCommand::StepFrame(delta) => {
                     playing = false;
+                    reached_end = false;
                     audio.set_playing(false);
                     if let Some(dec) = &decoder {
                         let dt = f64::from(delta) / dec.fps().max(1.0);
@@ -587,6 +626,7 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                         && pts > tout
                     {
                         playing = false;
+                        reached_end = true;
                         audio.set_playing(false);
                         let _ = evt_tx.try_send(PlayerEvent::PlaybackEnded(tout));
                         continue;
@@ -605,10 +645,27 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                     }
 
                     current_pts = pts;
+                    frames_since_play += 1;
                     let _ = evt_tx.try_send(PlayerEvent::Frame(frame));
                 }
                 Ok(None) => {
+                    let start_t = trim_in_sec.unwrap_or(0.0);
+                    if frames_since_play == 0 && current_pts > start_t + 0.02 {
+                        // Play was pressed right on the final video frame (where container duration
+                        // exceeded final video PTS); rewind immediately and play from start!
+                        if let Ok(Some(first_frame)) = dec.seek_exact(start_t) {
+                            current_pts = first_frame.pts_sec;
+                            audio.seek(current_pts);
+                            audio.set_playing(true);
+                            wall_start = Instant::now();
+                            pts_at_wall_start = current_pts;
+                            frames_since_play = 1;
+                            let _ = evt_tx.send(PlayerEvent::Frame(first_frame));
+                            continue;
+                        }
+                    }
                     playing = false;
+                    reached_end = true;
                     audio.set_playing(false);
                     let _ = evt_tx.try_send(PlayerEvent::PlaybackEnded(current_pts));
                 }
@@ -619,5 +676,60 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn pressing_play_at_end_of_clip_restarts_from_beginning() {
+        let tmp_mp4 = std::env::temp_dir().join(format!(
+            "headroom_eof_restart_test_{}.mp4",
+            std::process::id()
+        ));
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=64x64:r=20:d=0.4",
+                "-c:v",
+                "mpeg4",
+                tmp_mp4.to_str().unwrap(),
+            ])
+            .output()
+            .expect("synthesize short MP4");
+        assert!(status.status.success());
+
+        let player = InteractivePlayer::new();
+        player.send(PlayerCommand::Open {
+            path: tmp_mp4.clone(),
+            trim_in_sec: None,
+            trim_out_sec: None,
+        });
+        thread::sleep(Duration::from_millis(80));
+        let _ = player.poll_latest();
+
+        // Scrub to 100% end of clip (`0.4s`) and press Play -> must rewind to 0.0s and play through
+        player.send(PlayerCommand::Seek(0.40));
+        thread::sleep(Duration::from_millis(80));
+        let (end_frame, _, _) = player.poll_latest();
+        assert!(end_frame.unwrap().pts_sec >= 0.30);
+
+        player.send(PlayerCommand::SetPlaying(true));
+        thread::sleep(Duration::from_millis(60));
+        let (restarted_frame, _, _) = player.poll_latest();
+        let restarted_pts = restarted_frame.expect("must emit restarted frame").pts_sec;
+        assert!(
+            restarted_pts < 0.15,
+            "Pressing Play at end of clip must restart near 0.0s, got {restarted_pts}"
+        );
+
+        let _ = std::fs::remove_file(&tmp_mp4);
     }
 }
