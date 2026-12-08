@@ -43,6 +43,13 @@ fn quantize_c_p010(c_norm: f32) -> u32 {
     return u32(code10) << 6u;
 }
 
+fn load_ycbcr(x: i32, y: i32, max_x: i32, max_y: i32) -> vec3<f32> {
+    let cx = clamp(x, 0, max_x);
+    let cy = clamp(y, 0, max_y);
+    let pq = nits_to_pq_vec3(max(textureLoad(graded_tex, vec2<i32>(cx, cy), 0).xyz, vec3<f32>(0.0)));
+    return rgb_pq_to_ycbcr(pq);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_w = params.width / 2u;
@@ -53,16 +60,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let x0 = i32(gid.x * 2u);
     let y0 = i32(gid.y * 2u);
+    let max_x = i32(params.width) - 1;
+    let max_y = i32(params.height) - 1;
 
-    let p00 = nits_to_pq_vec3(max(textureLoad(graded_tex, vec2<i32>(x0, y0), 0).xyz, vec3<f32>(0.0)));
-    let p10 = nits_to_pq_vec3(max(textureLoad(graded_tex, vec2<i32>(x0 + 1, y0), 0).xyz, vec3<f32>(0.0)));
-    let p01 = nits_to_pq_vec3(max(textureLoad(graded_tex, vec2<i32>(x0, y0 + 1), 0).xyz, vec3<f32>(0.0)));
-    let p11 = nits_to_pq_vec3(max(textureLoad(graded_tex, vec2<i32>(x0 + 1, y0 + 1), 0).xyz, vec3<f32>(0.0)));
-
-    let yuv00 = rgb_pq_to_ycbcr(p00);
-    let yuv10 = rgb_pq_to_ycbcr(p10);
-    let yuv01 = rgb_pq_to_ycbcr(p01);
-    let yuv11 = rgb_pq_to_ycbcr(p11);
+    let yuv00 = load_ycbcr(x0, y0, max_x, max_y);
+    let yuv10 = load_ycbcr(x0 + 1, y0, max_x, max_y);
+    let yuv01 = load_ycbcr(x0, y0 + 1, max_x, max_y);
+    let yuv11 = load_ycbcr(x0 + 1, y0 + 1, max_x, max_y);
 
     let y_top_word = quantize_y_p010(yuv00.x) | (quantize_y_p010(yuv10.x) << 16u);
     let y_bot_word = quantize_y_p010(yuv01.x) | (quantize_y_p010(yuv11.x) << 16u);
@@ -70,13 +74,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     p010_words[u32(y0) * half_w + gid.x] = y_top_word;
     p010_words[u32(y0 + 1) * half_w + gid.x] = y_bot_word;
 
-    // BT.2100 `chromaloc=topleft` (Type 2): horizontally co-sited with left column (`x0`),
-    // vertically centered/averaged between `y0` and `y0 + 1`? Wait: Type 2 is top-left (horizontally
-    // AND vertically co-sited at 0,0 with gentle anti-alias filtering). Simple [0.5, 0.5] vertical or
-    // [0.5*p00 + 0.25*p01 + 0.25*p10] preserves chroma edges cleanly without aliasing.
-    let cb_avg = 0.5 * yuv00.y + 0.5 * yuv01.y;
-    let cr_avg = 0.5 * yuv00.z + 0.5 * yuv01.z;
-    let uv_word = quantize_c_p010(cb_avg) | (quantize_c_p010(cr_avg) << 16u);
+    // BT.2100 `chromaloc=topleft` (Type 2): co-sited at `(x0, y0)` using a zero-phase
+    // separable [0.25, 0.5, 0.25] x [0.25, 0.5, 0.25] anti-aliasing filter.
+    let yuv_m1_m1 = load_ycbcr(x0 - 1, y0 - 1, max_x, max_y);
+    let yuv_0_m1 = load_ycbcr(x0, y0 - 1, max_x, max_y);
+    let yuv_p1_m1 = load_ycbcr(x0 + 1, y0 - 1, max_x, max_y);
+    let yuv_m1_0 = load_ycbcr(x0 - 1, y0, max_x, max_y);
+    let yuv_m1_p1 = load_ycbcr(x0 - 1, y0 + 1, max_x, max_y);
+
+    let c_top = 0.25 * yuv_m1_m1.yz + 0.5 * yuv_0_m1.yz + 0.25 * yuv_p1_m1.yz;
+    let c_mid = 0.25 * yuv_m1_0.yz + 0.5 * yuv00.yz + 0.25 * yuv10.yz;
+    let c_bot = 0.25 * yuv_m1_p1.yz + 0.5 * yuv01.yz + 0.25 * yuv11.yz;
+    let c_avg = 0.25 * c_top + 0.5 * c_mid + 0.25 * c_bot;
+    let uv_word = quantize_c_p010(c_avg.x) | (quantize_c_p010(c_avg.y) << 16u);
 
     let uv_base_u32 = half_w * params.height;
     p010_words[uv_base_u32 + gid.y * half_w + gid.x] = uv_word;

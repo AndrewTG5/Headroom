@@ -15,6 +15,7 @@ pub struct NvencExportJob {
     pub fps_num: u32,
     pub fps_den: u32,
     pub detected_profile: ResolvedColorProfile,
+    pub source_full_range: bool,
     pub use_avhw_fast_path: bool,
     /// For graded/trimmed pipe path: either the original MP4 (when untrimmed) or a temp trimmed WAV.
     pub audio_source_path: Option<std::path::PathBuf>,
@@ -72,12 +73,17 @@ impl NvencExportJob {
             "--chromaloc".into(),
             "topleft".into(),
             "--colorrange".into(),
-            "full".into(),
+            "limited".into(),
             "--master-display".into(),
             self.mastering_display.to_nvencc_arg().into(),
             "--max-cll".into(),
             self.hdr10_cll.to_nvencc_arg(),
         ]);
+
+        if self.use_avhw_fast_path && self.source_full_range {
+            args.push("--vpp-colorspace".into());
+            args.push("range=full:limited".into());
+        }
 
         if self.use_avhw_fast_path {
             args.extend([
@@ -144,6 +150,7 @@ mod tests {
             fps_num: 60000,
             fps_den: 1001,
             detected_profile: ResolvedColorProfile::HdrPqBt2020,
+            source_full_range: true,
             use_avhw_fast_path: true,
             audio_source_path: None,
             metadata_tags: vec![],
@@ -170,6 +177,41 @@ mod tests {
                 "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)"
             ]));
         assert!(args.windows(2).any(|w| w == ["--max-cll", "942,187"]));
+        assert!(args.windows(2).any(|w| w == ["--colorrange", "limited"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--vpp-colorspace", "range=full:limited"])
+        );
+    }
+
+    #[test]
+    fn avhw_limited_source_omits_vpp_colorspace() {
+        let job = NvencExportJob {
+            source_video: PathBuf::from(r"D:\Footage\MVI_0001.MP4"),
+            output_video: NvencExportJob::output_path_for(
+                Path::new(DEFAULT_EXPORT_DIR),
+                Path::new(r"D:\Footage\MVI_0001.MP4"),
+            ),
+            width: 3840,
+            height: 2160,
+            fps_num: 60000,
+            fps_den: 1001,
+            detected_profile: ResolvedColorProfile::HdrPqBt2020,
+            source_full_range: false,
+            use_avhw_fast_path: true,
+            audio_source_path: None,
+            metadata_tags: vec![],
+            mastering_display: MasteringDisplayPreset::default(),
+            hdr10_cll: Hdr10Measurement {
+                max_cll: 942,
+                max_fall: 187,
+                state_hash: 42,
+                sampled: false,
+            },
+        };
+        let args = job.build_nvencc_args();
+        assert!(args.windows(2).any(|w| w == ["--colorrange", "limited"]));
+        assert!(!args.iter().any(|a| a == "--vpp-colorspace"));
     }
 
     #[test]
@@ -182,6 +224,7 @@ mod tests {
             fps_num: 24000,
             fps_den: 1001,
             detected_profile: ResolvedColorProfile::CLog3CinemaGamut,
+            source_full_range: true,
             use_avhw_fast_path: false,
             audio_source_path: Some(PathBuf::from(r"C:\Temp\trim_audio.wav")),
             metadata_tags: vec![
@@ -209,5 +252,7 @@ mod tests {
                 .any(|w| w == ["--metadata", "creation_time=2026-12-06T09:00:00Z"])
         );
         assert!(!args.iter().any(|a| a.starts_with("encoder=")));
+        assert!(args.windows(2).any(|w| w == ["--colorrange", "limited"]));
+        assert!(!args.iter().any(|a| a == "--vpp-colorspace"));
     }
 }

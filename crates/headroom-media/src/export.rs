@@ -290,6 +290,7 @@ fn execute_single_task(
         fps_num: task.clip.fps_num,
         fps_den: task.clip.fps_den,
         detected_profile: task.clip.detected_profile,
+        source_full_range: task.clip.full_range,
         use_avhw_fast_path,
         audio_source_path,
         metadata_tags: task.clip.global_metadata.clone(),

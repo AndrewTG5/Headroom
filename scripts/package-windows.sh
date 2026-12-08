@@ -61,7 +61,7 @@ for dll in avcodec-62.dll avformat-62.dll avutil-60.dll swresample-6.dll swscale
 done
 # Copy NVEncC64.exe and its FFmpeg / CUDA / MSVC runtime DLLs (skipping unused 143MB HWEncVppPreview & AI VFX weights)
 cp "${NVENC_EXTRACT}/NVEncC64.exe" "${DIST_DIR}/"
-for pattern in "av*.dll" "sw*.dll" "cudart*.dll" "msvcp*.dll" "vcruntime*.dll" "libplacebo*.dll"; do
+for pattern in "av*.dll" "sw*.dll" "cudart*.dll" "nvrtc*.dll" "msvcp*.dll" "vcruntime*.dll" "libplacebo*.dll"; do
     for f in "${NVENC_EXTRACT}"/${pattern}; do
         [[ -f "${f}" ]] && cp "${f}" "${DIST_DIR}/"
     done

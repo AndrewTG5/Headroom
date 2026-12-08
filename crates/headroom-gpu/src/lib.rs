@@ -243,4 +243,96 @@ mod tests {
             Some(wgpu::TextureFormat::Rgba16Float),
         );
     }
+
+    #[test]
+    fn p010_chroma_uses_topleft_siting() {
+        let mut engine = pollster::block_on(create_headless_engine()).expect("headless gpu");
+
+        let width = 64_u32;
+        let height = 64_u32;
+        let half_w = (width / 2) as usize;
+        let half_h = (height / 2) as usize;
+
+        let y_u16 = vec![420_u16; (width * height) as usize];
+        let mut u_u16 = vec![512_u16; half_w * height as usize];
+        let v_u16 = vec![512_u16; half_w * height as usize];
+
+        for cx in 0..half_w {
+            // Even-row impulse at y = 8 (co-sited with cy = 4)
+            u_u16[8 * half_w + cx] = 612;
+            // Odd-row impulse at y = 25 (midway between cy = 12 at y = 24 and cy = 13 at y = 26)
+            u_u16[25 * half_w + cx] = 612;
+        }
+
+        let frame = DecodedYuvFrame {
+            width,
+            height,
+            pts_sec: 0.0,
+            format: YuvPixelFormat::Yuv422P10Le,
+            full_range: false,
+            y_plane: bytemuck::cast_slice(&y_u16).to_vec(),
+            u_plane: bytemuck::cast_slice(&u_u16).to_vec(),
+            v_plane: bytemuck::cast_slice(&v_u16).to_vec(),
+        };
+        engine.upload_frame(&frame);
+
+        let params = GradeParams::default();
+        let mut enc = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        engine
+            .encode_grade_pass(&mut enc, &params, ResolvedColorProfile::HdrPqBt2020, false)
+            .unwrap();
+        let expected_p010_bytes = engine.encode_pack_p010(&mut enc, 0).unwrap();
+        engine.queue.submit([enc.finish()]);
+
+        let mut p010_raw = Vec::new();
+        engine
+            .read_packed_p010_into(0, |bytes| {
+                p010_raw.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(p010_raw.len(), expected_p010_bytes);
+
+        let words16: &[u16] = bytemuck::cast_slice(&p010_raw);
+        let uv_base = (width * height) as usize;
+        let sample_uv = |cx: usize, cy: usize| -> (i32, i32) {
+            assert!(cy < half_h);
+            let idx = uv_base + (cy * half_w + cx) * 2;
+            let cb10 = (words16[idx] >> 6) as i32;
+            let cr10 = (words16[idx + 1] >> 6) as i32;
+            (cb10, cr10)
+        };
+
+        let cx = 16;
+
+        // Even-row impulse at y = 8 -> centered at cy = 4 (~512 + 50 = 562), neighbors unaffected
+        let (cb_3, cr_3) = sample_uv(cx, 3);
+        let (cb_4, cr_4) = sample_uv(cx, 4);
+        let (cb_5, cr_5) = sample_uv(cx, 5);
+        assert!((cb_3 - 512).abs() <= 1, "expected neutral cb at cy=3, got {cb_3}");
+        assert!((cb_4 - 562).abs() <= 2, "expected ~562 cb at cy=4, got {cb_4}");
+        assert!((cb_5 - 512).abs() <= 1, "expected neutral cb at cy=5, got {cb_5}");
+
+        // Odd-row impulse at y = 25 -> split evenly between cy = 12 and cy = 13 (~512 + 25 = 537)
+        let (cb_11, cr_11) = sample_uv(cx, 11);
+        let (cb_12, cr_12) = sample_uv(cx, 12);
+        let (cb_13, cr_13) = sample_uv(cx, 13);
+        let (cb_14, cr_14) = sample_uv(cx, 14);
+        assert!((cb_11 - 512).abs() <= 1, "expected neutral cb at cy=11, got {cb_11}");
+        assert!((cb_12 - 537).abs() <= 2, "expected ~537 cb at cy=12, got {cb_12}");
+        assert!((cb_13 - 537).abs() <= 2, "expected ~537 cb at cy=13, got {cb_13}");
+        assert!(
+            (cb_12 - cb_13).abs() <= 1,
+            "expected symmetric vertical split for odd-row impulse: cy=12={cb_12}, cy=13={cb_13}"
+        );
+        assert!((cb_14 - 512).abs() <= 1, "expected neutral cb at cy=14, got {cb_14}");
+
+        let (cb_0, cr_0) = sample_uv(cx, 0);
+        assert!((cb_0 - 512).abs() <= 1, "expected neutral cb at cy=0, got {cb_0}");
+        for (row, cr) in [(0, cr_0), (3, cr_3), (4, cr_4), (5, cr_5), (11, cr_11), (12, cr_12), (13, cr_13), (14, cr_14)] {
+            assert!((cr - 512).abs() <= 1, "expected neutral cr at cy={row}, got {cr}");
+        }
+    }
 }
