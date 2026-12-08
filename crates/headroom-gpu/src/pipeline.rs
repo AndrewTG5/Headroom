@@ -71,14 +71,48 @@ struct PackParamsGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ProbeParamsGpu {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct PresentUniformsGpu {
     pub bt2020_to_scrgb_col0: [f32; 4],
     pub bt2020_to_scrgb_col1: [f32; 4],
     pub bt2020_to_scrgb_col2: [f32; 4],
     pub ndc_rect: [f32; 4],
+    pub uv_rect: [f32; 4],
     pub sdr_white_scale: f32,
     pub show_zebras: u32,
     pub zebra_nits: f32,
+    pub frame_index: u32,
+    pub show_false_color: u32,
+    pub show_shadow_clip: u32,
+    pub show_highlight_clip: u32,
+    pub nearest_filter: u32,
+    pub clip_ceiling_nits: f32,
+    pub shadow_crush_nits: f32,
+    pub tex_width: u32,
+    pub tex_height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PresentViewOptions {
+    pub ndc_video_rect: [f32; 4],
+    pub uv_video_rect: [f32; 4],
+    pub sdr_white_scale: f32,
+    pub show_zebras: bool,
+    pub zebra_nits: f32,
+    pub show_false_color: bool,
+    pub show_shadow_clip: bool,
+    pub show_highlight_clip: bool,
+    pub clip_ceiling_nits: f32,
+    pub shadow_crush_nits: f32,
+    pub nearest_filter: bool,
     pub frame_index: u32,
 }
 
@@ -127,6 +161,12 @@ pub struct GpuGradingEngine {
     pack_bgl: wgpu::BindGroupLayout,
     pack_pipeline: wgpu::ComputePipeline,
     pack_uniform_buf: wgpu::Buffer,
+
+    probe_bgl: wgpu::BindGroupLayout,
+    probe_pipeline: wgpu::ComputePipeline,
+    probe_uniform_buf: wgpu::Buffer,
+    probe_gpu_buf: wgpu::Buffer,
+    probe_staging_buf: wgpu::Buffer,
 
     present_bgl: Option<wgpu::BindGroupLayout>,
     present_video_pipeline: Option<wgpu::RenderPipeline>,
@@ -453,6 +493,53 @@ impl GpuGradingEngine {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        // --- 1-Pixel Cursor Loupe Probe Pipeline ---
+        let probe_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("probe_pixel.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "shaders/probe_pixel.wgsl"
+            ))),
+        });
+        let probe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("probe_bgl"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::COMPUTE),
+                float_tex_bgl_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_bgl_entry(2, false),
+            ],
+        });
+        let probe_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("probe_pl"),
+            bind_group_layouts: &[Some(&probe_bgl)],
+            immediate_size: 0,
+        });
+        let probe_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("probe_pipeline"),
+            layout: Some(&probe_pl),
+            module: &probe_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let probe_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe_uniform_buf"),
+            size: core::mem::size_of::<ProbeParamsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let probe_gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe_gpu_buf"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let probe_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe_staging_buf"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
             device,
             queue,
@@ -473,6 +560,11 @@ impl GpuGradingEngine {
             pack_bgl,
             pack_pipeline,
             pack_uniform_buf,
+            probe_bgl,
+            probe_pipeline,
+            probe_uniform_buf,
+            probe_gpu_buf,
+            probe_staging_buf,
             present_bgl,
             present_video_pipeline,
             present_ui_pipeline,
@@ -899,6 +991,61 @@ impl GpuGradingEngine {
         Ok(snap)
     }
 
+    /// Probes a single graded texel `(x, y)` in linear BT.2020 nits (`16 bytes` readback, `<0.03 ms`).
+    pub fn probe_graded_pixel_nits(&self, x: u32, y: u32) -> anyhow::Result<[f32; 3]> {
+        let Some(cache) = &self.frame_cache else {
+            bail!("No graded frame available to probe");
+        };
+        let params = ProbeParamsGpu {
+            x: x.min(cache.width.saturating_sub(1)),
+            y: y.min(cache.height.saturating_sub(1)),
+            width: cache.width,
+            height: cache.height,
+        };
+        self.queue
+            .write_buffer(&self.probe_uniform_buf, 0, bytemuck::bytes_of(&params));
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("probe_bg"),
+            layout: &self.probe_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.probe_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&cache.graded_sample_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.probe_gpu_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pixel_probe_encoder"),
+            });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pixel_probe_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.probe_pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&self.probe_gpu_buf, 0, &self.probe_staging_buf, 0, 16);
+        self.queue.submit([enc.finish()]);
+
+        let bytes = map_and_read_bytes(&self.device, &self.probe_staging_buf, 16)?;
+        let rgba: &[f32] = bytemuck::cast_slice(&bytes);
+        Ok([rgba[0], rgba[1], rgba[2]])
+    }
+
     /// Encodes `pack_p010.wgsl` and copies into staging slot `slot_idx % 2` for double-buffered export.
     pub fn encode_pack_p010(&self, encoder: &mut wgpu::CommandEncoder, slot_idx: usize) -> anyhow::Result<usize> {
         let Some(cache) = &self.frame_cache else {
@@ -990,11 +1137,7 @@ impl GpuGradingEngine {
         encoder: &mut wgpu::CommandEncoder,
         surface_view: &wgpu::TextureView,
         ui_rgba8_view: &wgpu::TextureView,
-        ndc_video_rect: [f32; 4],
-        sdr_white_scale: f32,
-        show_zebras: bool,
-        zebra_nits: f32,
-        frame_index: u32,
+        opts: &PresentViewOptions,
     ) -> anyhow::Result<()> {
         let (Some(bgl), Some(video_pipe), Some(ui_pipe)) = (
             &self.present_bgl,
@@ -1004,16 +1147,30 @@ impl GpuGradingEngine {
             bail!("GpuGradingEngine was initialized without a surface format");
         };
 
+        let (tex_width, tex_height) = self
+            .frame_cache
+            .as_ref()
+            .map_or((0, 0), |c| (c.width, c.height));
+
         let m_cols = mat3_to_wgsl_cols(bt2020_to_scrgb_matrix());
         let uniforms = PresentUniformsGpu {
             bt2020_to_scrgb_col0: m_cols[0],
             bt2020_to_scrgb_col1: m_cols[1],
             bt2020_to_scrgb_col2: m_cols[2],
-            ndc_rect: ndc_video_rect,
-            sdr_white_scale,
-            show_zebras: u32::from(show_zebras),
-            zebra_nits,
-            frame_index,
+            ndc_rect: opts.ndc_video_rect,
+            uv_rect: opts.uv_video_rect,
+            sdr_white_scale: opts.sdr_white_scale,
+            show_zebras: u32::from(opts.show_zebras),
+            zebra_nits: opts.zebra_nits,
+            frame_index: opts.frame_index,
+            show_false_color: u32::from(opts.show_false_color),
+            show_shadow_clip: u32::from(opts.show_shadow_clip),
+            show_highlight_clip: u32::from(opts.show_highlight_clip),
+            nearest_filter: u32::from(opts.nearest_filter),
+            clip_ceiling_nits: opts.clip_ceiling_nits,
+            shadow_crush_nits: opts.shadow_crush_nits,
+            tex_width,
+            tex_height,
         };
         self.queue
             .write_buffer(&self.present_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1058,8 +1215,7 @@ impl GpuGradingEngine {
             ],
         });
 
-        // Clear background to neutral dark charcoal scaled by SDR white level (`~0.012 * sdr_white_scale`)
-        let bg_c = 0.010 * f64::from(sdr_white_scale);
+        let bg_c = 0.010 * f64::from(opts.sdr_white_scale);
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hdr_present_render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

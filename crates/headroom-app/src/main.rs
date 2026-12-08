@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui_wgpu::wgpu;
+use headroom_gpu::PresentViewOptions;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -43,7 +44,7 @@ impl HeadroomApp {
             return;
         };
 
-        self.state.tick(&mut hdr.gpu);
+        self.state.tick(&self.egui_ctx, &mut hdr.gpu);
 
         let surface_tex = match hdr.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
@@ -61,10 +62,16 @@ impl HeadroomApp {
         let raw_input = egui_state.take_egui_input(&hdr.window);
         let state_ref = &mut self.state;
         let gpu_ref = &mut hdr.gpu;
-        let mut ndc_video_rect = [0.0_f32; 4];
+        let mut vp_layout = ui::ViewportRenderLayout {
+            ndc_video_rect: [0.0; 4],
+            uv_video_rect: [0.0, 0.0, 1.0, 1.0],
+            nearest_filter: false,
+            clip_ceiling_nits: 1000.0,
+            shadow_crush_nits: 0.005,
+        };
 
         let full_output = self.egui_ctx.run_ui(raw_input, |root_ui| {
-            ndc_video_rect = ui::draw_ui(root_ui, state_ref, gpu_ref);
+            vp_layout = ui::draw_ui(root_ui, state_ref, gpu_ref);
         });
 
         // Apply any slider or hold-to-bypass changes immediately on this exact frame!
@@ -130,15 +137,25 @@ impl HeadroomApp {
         let surface_view = surface_tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let present_opts = PresentViewOptions {
+            ndc_video_rect: vp_layout.ndc_video_rect,
+            uv_video_rect: vp_layout.uv_video_rect,
+            sdr_white_scale: hdr.sdr_white_scale,
+            show_zebras: self.state.show_zebras,
+            zebra_nits: self.state.zebra_nits,
+            show_false_color: self.state.show_false_color,
+            show_shadow_clip: self.state.show_shadow_clip,
+            show_highlight_clip: self.state.show_highlight_clip,
+            clip_ceiling_nits: vp_layout.clip_ceiling_nits,
+            shadow_crush_nits: vp_layout.shadow_crush_nits,
+            nearest_filter: vp_layout.nearest_filter,
+            frame_index: hdr.frame_index,
+        };
         let _ = hdr.gpu.render_hdr_frame_and_ui(
             &mut encoder,
             &surface_view,
             &hdr.ui_tex_view,
-            ndc_video_rect,
-            hdr.sdr_white_scale,
-            self.state.show_zebras,
-            self.state.zebra_nits,
-            hdr.frame_index,
+            &present_opts,
         );
         hdr.frame_index = hdr.frame_index.wrapping_add(1);
 

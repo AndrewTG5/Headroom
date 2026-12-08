@@ -154,9 +154,151 @@ pub fn cinema_gamut_to_xyz() -> Mat3 {
     rgb_to_xyz_matrix([0.740, 0.270], [0.170, 1.140], [0.080, -0.100], D65_XY)
 }
 
+/// Display P3 / DCI-P3 D65 RGB -> XYZ (D65)
+pub fn dci_p3_d65_to_xyz() -> Mat3 {
+    rgb_to_xyz_matrix([0.680, 0.320], [0.265, 0.690], [0.150, 0.060], D65_XY)
+}
+
 /// Linear BT.2020 -> Linear BT.709 / sRGB (used for Windows scRGB swapchain output, preserving negative wide-gamut excursions).
 pub fn bt2020_to_scrgb_matrix() -> Mat3 {
     mat3_mul(mat3_inv(bt709_to_xyz()), bt2020_to_xyz())
+}
+
+/// Linear BT.2020 -> Linear Display P3 (D65) for gamut-tier classification.
+pub fn bt2020_to_p3_d65_matrix() -> Mat3 {
+    mat3_mul(mat3_inv(dci_p3_d65_to_xyz()), bt2020_to_xyz())
+}
+
+/// Smallest standard color gamut enclosing a linear BT.2020 RGB sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamutTier {
+    Rec709,
+    DciP3,
+    Bt2020,
+}
+
+impl GamutTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rec709 => "Rec.709",
+            Self::DciP3 => "P3",
+            Self::Bt2020 => "BT.2020",
+        }
+    }
+}
+
+/// Classifies a linear BT.2020 RGB triplet (in nits) into `Rec.709`, `P3`, or `BT.2020`.
+pub fn classify_gamut_tier(bt2020_nits: [f32; 3]) -> GamutTier {
+    let r = bt2020_nits[0].max(0.0);
+    let g = bt2020_nits[1].max(0.0);
+    let b = bt2020_nits[2].max(0.0);
+    let peak = r.max(g).max(b);
+    if peak < 0.02 {
+        return GamutTier::Rec709;
+    }
+
+    let norm = [r / peak, g / peak, b / peak];
+    let rgb_709 = mat3_mul_vec(bt2020_to_scrgb_matrix(), norm);
+    // Tolerance of -0.0015 (~1.3 10-bit LSBs) avoids neutral-grey YCbCr rounding noise without swallowing subtle P3 colors
+    if rgb_709[0] >= -0.0015 && rgb_709[1] >= -0.0015 && rgb_709[2] >= -0.0015 {
+        return GamutTier::Rec709;
+    }
+
+    let rgb_p3 = mat3_mul_vec(bt2020_to_p3_d65_matrix(), norm);
+    if rgb_p3[0] >= -0.0015 && rgb_p3[1] >= -0.0015 && rgb_p3[2] >= -0.0015 {
+        return GamutTier::DciP3;
+    }
+
+    GamutTier::Bt2020
+}
+
+/// Complete HDR colorist inspection metrics for a single graded pixel under the cursor.
+#[derive(Debug, Clone, Copy)]
+pub struct PixelLoupeInfo {
+    pub x: u32,
+    pub y: u32,
+    pub luma_nits: f32,
+    pub rgb_nits: [f32; 3],
+    /// Narrow-range 10-bit PQ video code values (`64..=940`).
+    pub rgb_pq_cv10: [u16; 3],
+    /// Exposure stops relative to 18% HDR diffuse grey (`36.5 nits` = `0.18 * 203 nits`).
+    pub stops_vs_18pct_grey: f32,
+    pub gamut_tier: GamutTier,
+    /// Softly tone-mapped sRGB 8-bit preview swatch `[R, G, B]`.
+    pub srgb_swatch: [u8; 3],
+}
+
+pub const HDR_18PCT_GREY_NITS: f32 = 36.5;
+
+impl PixelLoupeInfo {
+    pub fn from_bt2020_nits(x: u32, y: u32, raw_nits: [f32; 3]) -> Self {
+        let rgb_nits = [
+            raw_nits[0].clamp(0.0, 10000.0),
+            raw_nits[1].clamp(0.0, 10000.0),
+            raw_nits[2].clamp(0.0, 10000.0),
+        ];
+        let luma_nits = 0.2627 * rgb_nits[0] + 0.6780 * rgb_nits[1] + 0.0593 * rgb_nits[2];
+        let to_cv10 = |n: f32| -> u16 {
+            (64.0 + 876.0 * nits_to_pq(n)).round().clamp(64.0, 940.0) as u16
+        };
+        let rgb_pq_cv10 = [
+            to_cv10(rgb_nits[0]),
+            to_cv10(rgb_nits[1]),
+            to_cv10(rgb_nits[2]),
+        ];
+        let stops_vs_18pct_grey = (luma_nits.max(0.0001) / HDR_18PCT_GREY_NITS).log2();
+        let gamut_tier = classify_gamut_tier(rgb_nits);
+        let srgb_swatch = tonemap_bt2020_nits_to_srgb8(rgb_nits);
+
+        Self {
+            x,
+            y,
+            luma_nits,
+            rgb_nits,
+            rgb_pq_cv10,
+            stops_vs_18pct_grey,
+            gamut_tier,
+            srgb_swatch,
+        }
+    }
+}
+
+/// Lightweight Reinhard HDR BT.2020 nits -> sRGB 8-bit tone-mapper used for UI swatches and filmstrip thumbnails.
+#[inline]
+pub fn tonemap_bt2020_nits_to_srgb8(bt2020_nits: [f32; 3]) -> [u8; 3] {
+    // Normalize 203-nit HDR diffuse white to 1.0, apply luminance-preserving Reinhard shoulder, convert to sRGB
+    let norm = [
+        (bt2020_nits[0].max(0.0)) / 203.0,
+        (bt2020_nits[1].max(0.0)) / 203.0,
+        (bt2020_nits[2].max(0.0)) / 203.0,
+    ];
+    let peak = norm[0].max(norm[1]).max(norm[2]);
+    let mapped_scale = if peak > 1e-5 {
+        let compressed = peak / (1.0 + 0.35 * peak);
+        (compressed * 1.35) / peak
+    } else {
+        1.0
+    };
+    let bt2020_tm = [
+        norm[0] * mapped_scale,
+        norm[1] * mapped_scale,
+        norm[2] * mapped_scale,
+    ];
+    let lin_709 = mat3_mul_vec(bt2020_to_scrgb_matrix(), bt2020_tm);
+    let to_srgb8 = |c: f32| -> u8 {
+        let v = c.clamp(0.0, 1.0);
+        let g = if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    [
+        to_srgb8(lin_709[0]),
+        to_srgb8(lin_709[1]),
+        to_srgb8(lin_709[2]),
+    ]
 }
 
 const BRADFORD: Mat3 = [
@@ -344,5 +486,26 @@ mod tests {
         let warm = white_balance_matrix(ResolvedColorProfile::HdrPqBt2020, 40.0, 0.0);
         let rgb = mat3_mul_vec(warm, [1.0, 1.0, 1.0]);
         assert!(rgb[0] > rgb[2], "Positive temperature must warm R relative to B: {rgb:?}");
+    }
+
+    #[test]
+    fn gamut_tier_and_loupe_metrics_classify_accurately() {
+        // Pure BT.2020 Green primary [0, 200, 0] lies strictly outside both Rec.709 and DCI-P3
+        assert_eq!(classify_gamut_tier([0.0, 200.0, 0.0]), GamutTier::Bt2020);
+
+        // Pure DCI-P3 Red converted into BT.2020 lies outside Rec.709 but inside P3
+        let p3_to_bt2020 = mat3_mul(mat3_inv(bt2020_to_xyz()), dci_p3_d65_to_xyz());
+        let p3_red_in_2020 = mat3_mul_vec(p3_to_bt2020, [200.0, 0.0, 0.0]);
+        assert_eq!(classify_gamut_tier(p3_red_in_2020), GamutTier::DciP3);
+
+        // Pure Rec.709 Red converted into BT.2020 lies inside Rec.709
+        let r709_to_bt2020 = mat3_mul(mat3_inv(bt2020_to_xyz()), bt709_to_xyz());
+        let r709_red_in_2020 = mat3_mul_vec(r709_to_bt2020, [200.0, 0.0, 0.0]);
+        assert_eq!(classify_gamut_tier(r709_red_in_2020), GamutTier::Rec709);
+
+        // 18% grey (36.5 nits) must read 0.00 EV stops
+        let loupe = PixelLoupeInfo::from_bt2020_nits(100, 200, [36.5, 36.5, 36.5]);
+        assert!(loupe.stops_vs_18pct_grey.abs() < 1e-4);
+        assert_eq!(loupe.gamut_tier, GamutTier::Rec709);
     }
 }

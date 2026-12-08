@@ -46,7 +46,7 @@ impl NvencExportJob {
             args.push("-".into());
         }
 
-        // Hardcoded AV1 Blackwell UHQ encoding settings from user's script
+        // Hardcoded AV1 Blackwell UHQ encoding settings
         args.extend([
             "--codec".into(),
             "av1".into(),
@@ -60,6 +60,9 @@ impl NvencExportJob {
             "24".into(),
             "--multipass".into(),
             "2pass-full".into(),
+            "--aq".into(),
+            "--lookahead".into(),
+            "32".into(),
             "--colorprim".into(),
             "bt2020".into(),
             "--transfer".into(),
@@ -69,7 +72,7 @@ impl NvencExportJob {
             "--chromaloc".into(),
             "topleft".into(),
             "--colorrange".into(),
-            "limited".into(),
+            "full".into(),
             "--master-display".into(),
             self.mastering_display.to_nvencc_arg().into(),
             "--max-cll".into(),
@@ -161,10 +164,11 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--audio-codec", "libopus"]));
         assert!(args.windows(2).any(|w| w == ["--audio-bitrate", "320"]));
         assert!(args.windows(2).any(|w| w == ["--metadata", "copy"]));
-        assert!(args.windows(2).any(|w| w == [
-            "--master-display",
-            "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)"
-        ]));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--master-display",
+                "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)"
+            ]));
         assert!(args.windows(2).any(|w| w == ["--max-cll", "942,187"]));
     }
 
@@ -195,14 +199,15 @@ mod tests {
         let args = job.build_nvencc_args();
         assert!(args.contains(&"--raw".to_owned()));
         assert!(args.windows(2).any(|w| w == ["--input-csp", "p010"]));
-        assert!(args.windows(2).any(|w| w == [
-            "--audio-source",
-            r"C:\Temp\trim_audio.wav:codec=libopus;bitrate=320"
-        ]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--metadata", "creation_time=2026-12-06T09:00:00Z"]));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--audio-source",
+                r"C:\Temp\trim_audio.wav:codec=libopus;bitrate=320"
+            ]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--metadata", "creation_time=2026-12-06T09:00:00Z"])
+        );
         assert!(!args.iter().any(|a| a.starts_with("encoder=")));
     }
 }
-

@@ -2,11 +2,13 @@ pub mod audio;
 pub mod decoder;
 pub mod export;
 pub mod probe;
+pub mod thumbnail;
 
 pub use audio::*;
 pub use decoder::*;
 pub use export::*;
 pub use probe::*;
+pub use thumbnail::*;
 
 use std::sync::Once;
 

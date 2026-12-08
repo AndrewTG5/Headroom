@@ -48,6 +48,22 @@ impl MasteringDisplayPreset {
             }
         }
     }
+
+    pub fn max_luminance_nits(self) -> f32 {
+        match self {
+            Self::Rec2020D65_4000_0005 => 4000.0,
+            Self::Rec2020D65_1000_0005
+            | Self::Rec2020D65_1000_0001
+            | Self::DciP3D65_1000_0005 => 1000.0,
+        }
+    }
+
+    pub fn min_luminance_nits(self) -> f32 {
+        match self {
+            Self::Rec2020D65_1000_0001 => 0.0001,
+            _ => 0.005,
+        }
+    }
 }
 
 /// Measured CTA-861.3 Content Light Level Information for a clip under a specific grade & trim.

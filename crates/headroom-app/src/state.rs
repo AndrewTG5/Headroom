@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 
 use headroom_core::{
     ClipEditState, CubeLut, DEFAULT_EXPORT_DIR, GradeParams, Hdr10Measurement,
-    MasteringDisplayPreset, PeakRolloff,
+    MasteringDisplayPreset, PeakRolloff, PixelLoupeInfo,
 };
 use headroom_gpu::{GpuGradingEngine, ScopeSnapshot};
 use headroom_media::{
     BatchExportManager, ExportProgressEvent, ExportTask, InteractivePlayer, MediaClipInfo,
-    PlayerCommand, probe_media_clip,
+    PlayerCommand, ThumbnailGenerator, ThumbnailRequest, probe_media_clip,
 };
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +57,15 @@ impl AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ViewportZoom {
+    /// Fits the entire video frame inside the viewport
+    #[default]
+    Fit,
+    /// Physical monitor-pixel zoom factor (`1.0` = 100%, 1 video pixel = 1 physical monitor pixel).
+    MonitorScale(f32),
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum ClipExportState {
     #[default]
@@ -66,12 +75,12 @@ pub enum ClipExportState {
     Failed(String),
 }
 
-#[derive(Debug, Clone)]
 pub struct ClipEntry {
     pub info: MediaClipInfo,
     pub edit: ClipEditState,
     pub selected: bool,
     pub export_state: ClipExportState,
+    pub thumbnail: Option<egui::TextureHandle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +102,7 @@ pub struct HeadroomState {
 
     pub player: InteractivePlayer,
     pub exporter: BatchExportManager,
+    pub thumbnails: ThumbnailGenerator,
     pub export_banner: ActiveExportBanner,
 
     pub playing: bool,
@@ -104,11 +114,26 @@ pub struct HeadroomState {
     pub loaded_lut_cache: Option<(PathBuf, CubeLut)>,
     pub scopes: ScopeSnapshot,
 
+    // Diagnostic overlays
+    pub show_loupe: bool,
+    pub hovered_pixel: Option<(u32, u32)>,
+    pub probed_pixel_coords: Option<(u32, u32)>,
+    pub loupe_info: Option<PixelLoupeInfo>,
+
+    pub show_false_color: bool,
+    pub show_shadow_clip: bool,
+    pub show_highlight_clip: bool,
     pub show_zebras: bool,
     pub zebra_nits: f32,
     pub bypass_pre_lut: bool,
     pub bypass_lut: bool,
     pub bypass_post_lut: bool,
+
+    // Viewport Zoom & Pan (`1.0` scale = 100% native video pixels on physical monitor pixels)
+    pub zoom: ViewportZoom,
+    pub effective_monitor_scale: f32,
+    pub pan_uv: [f32; 2],
+
     pub status_message: Option<String>,
 }
 
@@ -121,6 +146,7 @@ impl HeadroomState {
             clipboard_grade: None,
             player: InteractivePlayer::new(),
             exporter: BatchExportManager::new(),
+            thumbnails: ThumbnailGenerator::new(2),
             export_banner: ActiveExportBanner::default(),
             playing: false,
             current_pts_sec: 0.0,
@@ -129,13 +155,47 @@ impl HeadroomState {
             needs_regrade: false,
             loaded_lut_cache: None,
             scopes: ScopeSnapshot::default(),
+            show_loupe: true,
+            hovered_pixel: None,
+            probed_pixel_coords: None,
+            loupe_info: None,
+            show_false_color: false,
+            show_shadow_clip: false,
+            show_highlight_clip: false,
             show_zebras: false,
             zebra_nits: 1000.0,
             bypass_pre_lut: false,
             bypass_lut: false,
             bypass_post_lut: false,
+            zoom: ViewportZoom::Fit,
+            effective_monitor_scale: 1.0,
+            pan_uv: [0.5, 0.5],
             status_message: None,
         }
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom = ViewportZoom::Fit;
+        self.pan_uv = [0.5, 0.5];
+    }
+
+    pub fn set_zoom_100_pct(&mut self) {
+        self.zoom = ViewportZoom::MonitorScale(1.0);
+    }
+
+    pub fn active_clip_ceiling_nits(&self) -> f32 {
+        let master_max = self.settings.mastering_display.max_luminance_nits();
+        if !self.bypass_post_lut
+            && let Some(idx) = self.active_idx
+            && let Some(roll) = self.clips[idx].edit.grade.peak_rolloff.ceiling_nits()
+        {
+            return roll;
+        }
+        master_max
+    }
+
+    pub fn active_shadow_crush_nits(&self) -> f32 {
+        self.settings.mastering_display.min_luminance_nits().max(0.005)
     }
 
     pub fn open_path(&mut self, path: &Path, gpu: &mut GpuGradingEngine) {
@@ -168,14 +228,23 @@ impl HeadroomState {
 
     pub fn load_clip_paths(&mut self, paths: Vec<PathBuf>, gpu: &mut GpuGradingEngine) {
         let mut loaded = Vec::with_capacity(paths.len());
+        let mut thumb_reqs = Vec::with_capacity(paths.len());
+
         for p in paths {
             match probe_media_clip(&p) {
                 Ok(info) => {
+                    thumb_reqs.push(ThumbnailRequest {
+                        path: info.path.clone(),
+                        duration_sec: info.duration_sec,
+                        detected_profile: info.detected_profile,
+                        full_range: info.full_range,
+                    });
                     loaded.push(ClipEntry {
                         info,
                         edit: ClipEditState::default(),
                         selected: false,
                         export_state: ClipExportState::Idle,
+                        thumbnail: None,
                     });
                 }
                 Err(e) => {
@@ -189,6 +258,10 @@ impl HeadroomState {
         }
 
         self.clips = loaded;
+        self.reset_zoom();
+        if thumb_reqs.len() > 1 {
+            self.thumbnails.request_batch(thumb_reqs);
+        }
         self.select_active_clip(0, gpu);
     }
 
@@ -205,6 +278,8 @@ impl HeadroomState {
         self.active_idx = Some(idx);
         self.playing = false;
         self.has_uploaded_frame = false;
+        self.probed_pixel_coords = None;
+        self.loupe_info = None;
 
         let entry = &self.clips[idx];
         let lut_path = entry.edit.grade.lut_path.clone();
@@ -370,8 +445,24 @@ impl HeadroomState {
         (cached.state_hash == expected_hash).then_some(cached)
     }
 
-    /// Polls decoded video frames and background export events; updates GPU textures & scopes when needed.
-    pub fn tick(&mut self, gpu: &mut GpuGradingEngine) {
+    /// Polls decoded video frames, background thumbnails, export events, and updates GPU scopes & Loupe.
+    pub fn tick(&mut self, egui_ctx: &egui::Context, gpu: &mut GpuGradingEngine) {
+        // 0. Drain async filmstrip video thumbnails
+        for thumb in self.thumbnails.drain_ready() {
+            if let Some(clip) = self.clips.iter_mut().find(|c| c.info.path == thumb.path) {
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [thumb.width as usize, thumb.height as usize],
+                    &thumb.rgba8,
+                );
+                let handle = egui_ctx.load_texture(
+                    format!("thumb_{}", clip.info.file_name),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                clip.thumbnail = Some(handle);
+            }
+        }
+
         // 1. Poll background export/measurement worker
         for evt in self.exporter.drain_events() {
             match evt {
@@ -466,7 +557,7 @@ impl HeadroomState {
             self.needs_regrade = true;
         }
 
-        // 3. Re-run GPU grade + PQ histogram + frame light levels whenever a new frame arrived
+        // 3. Re-run GPU grade + PQ histogram + frame light levels + Loupe probe
         self.regrade_if_needed(gpu);
     }
 
@@ -493,7 +584,10 @@ impl HeadroomState {
         g
     }
 
+    /// Re-evaluates `grade.wgsl`, PQ scopes, and the 1-pixel Cursor Loupe probe whenever a frame,
+    /// slider, bypass state, or hovered pixel coordinate changed.
     pub fn regrade_if_needed(&mut self, gpu: &mut GpuGradingEngine) {
+        let mut frame_or_grade_updated = false;
         if self.has_uploaded_frame
             && self.needs_regrade
             && let Some(idx) = self.active_idx
@@ -518,8 +612,26 @@ impl HeadroomState {
                 if let Ok(snap) = gpu.read_scope_snapshot() {
                     self.scopes = snap;
                 }
+                frame_or_grade_updated = true;
             }
             self.needs_regrade = false;
+        }
+
+        if self.show_loupe && self.has_uploaded_frame {
+            if let Some((px, py)) = self.hovered_pixel {
+                if frame_or_grade_updated || self.probed_pixel_coords != Some((px, py)) {
+                    if let Ok(nits) = gpu.probe_graded_pixel_nits(px, py) {
+                        self.loupe_info = Some(PixelLoupeInfo::from_bt2020_nits(px, py, nits));
+                        self.probed_pixel_coords = Some((px, py));
+                    }
+                }
+            } else {
+                self.loupe_info = None;
+                self.probed_pixel_coords = None;
+            }
+        } else {
+            self.loupe_info = None;
+            self.probed_pixel_coords = None;
         }
     }
 }

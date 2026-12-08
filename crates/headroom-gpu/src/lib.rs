@@ -146,6 +146,12 @@ mod tests {
             (recovered_top_nits - 1000.0).abs() < 8.0,
             "Recovered P010 top nits mismatch: {recovered_top_nits}"
         );
+
+        // Verify 1-pixel cursor probe returns ~1000 nits in top half and ~203 nits in bottom half
+        let top_px = engine.probe_graded_pixel_nits(10, 10).expect("probe top");
+        let bot_px = engine.probe_graded_pixel_nits(10, 48).expect("probe bottom");
+        assert!((top_px[0] - 1000.0).abs() < 6.0);
+        assert!((bot_px[1] - 203.0).abs() < 4.0);
     }
 
     #[test]
