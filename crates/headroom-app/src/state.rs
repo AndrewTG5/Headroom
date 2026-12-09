@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 pub struct AppSettings {
     pub export_dir: PathBuf,
     pub mastering_display: MasteringDisplayPreset,
-    pub fast_sampled_maxcll: bool,
 }
 
 impl Default for AppSettings {
@@ -24,7 +23,6 @@ impl Default for AppSettings {
         Self {
             export_dir: PathBuf::from(DEFAULT_EXPORT_DIR),
             mastering_display: MasteringDisplayPreset::default(),
-            fast_sampled_maxcll: false,
         }
     }
 }
@@ -67,11 +65,12 @@ pub enum ViewportZoom {
     MonitorScale(f32),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ClipExportState {
     #[default]
     Idle,
     Queued,
+    InProgress,
     Done(PathBuf),
     Failed(String),
 }
@@ -429,7 +428,6 @@ impl HeadroomState {
             edit: entry.edit.clone(),
             export_dir: self.settings.export_dir.clone(),
             mastering_display: self.settings.mastering_display,
-            fast_sampled_maxcll: self.settings.fast_sampled_maxcll,
             measure_only: true,
         }]);
     }
@@ -444,7 +442,6 @@ impl HeadroomState {
                     edit: entry.edit.clone(),
                     export_dir: self.settings.export_dir.clone(),
                     mastering_display: self.settings.mastering_display,
-                    fast_sampled_maxcll: self.settings.fast_sampled_maxcll,
                     measure_only: false,
                 });
             }
@@ -498,79 +495,7 @@ impl HeadroomState {
 
         // 1. Poll background export/measurement worker
         for evt in self.exporter.drain_events() {
-            match evt {
-                ExportProgressEvent::Started {
-                    clip_path,
-                    queue_index,
-                    queue_total,
-                    phase,
-                } => {
-                    self.export_banner = ActiveExportBanner {
-                        running: true,
-                        queue_index,
-                        queue_total,
-                        clip_name: clip_path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        phase,
-                        fraction: 0.0,
-                        fps: 0.0,
-                    };
-                }
-                ExportProgressEvent::Progress {
-                    queue_index,
-                    queue_total,
-                    phase,
-                    fraction,
-                    fps,
-                    ..
-                } => {
-                    self.export_banner.running = true;
-                    self.export_banner.queue_index = queue_index;
-                    self.export_banner.queue_total = queue_total;
-                    self.export_banner.phase = phase;
-                    self.export_banner.fraction = fraction;
-                    self.export_banner.fps = fps;
-                }
-                ExportProgressEvent::Measured {
-                    clip_path,
-                    measurement,
-                } => {
-                    if let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path) {
-                        c.edit.cached_hdr10 = Some(measurement);
-                        self.status_message = Some(format!(
-                            "{}: MaxCLL {} nits, MaxFALL {} nits",
-                            c.info.file_name, measurement.max_cll, measurement.max_fall
-                        ));
-                    }
-                }
-                ExportProgressEvent::ClipFinished {
-                    clip_path,
-                    output_path,
-                    measurement,
-                } => {
-                    if let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path) {
-                        c.edit.cached_hdr10 = Some(measurement);
-                        c.export_state = ClipExportState::Done(output_path.clone());
-                        self.status_message = Some(format!(
-                            "Exported {} (MaxCLL {}, MaxFALL {})",
-                            output_path.display(),
-                            measurement.max_cll,
-                            measurement.max_fall
-                        ));
-                    }
-                }
-                ExportProgressEvent::ClipFailed { clip_path, error } => {
-                    if let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path) {
-                        c.export_state = ClipExportState::Failed(error.clone());
-                    }
-                    self.status_message = Some(format!("Export failed: {error}"));
-                }
-                ExportProgressEvent::BatchIdle => {
-                    self.export_banner.running = false;
-                }
-            }
+            self.handle_export_event(evt);
         }
 
         // 2. Poll live preview decoder
@@ -652,6 +577,110 @@ impl HeadroomState {
             self.probed_pixel_coords = None;
         }
     }
+
+    pub fn handle_export_event(&mut self, evt: ExportProgressEvent) {
+        apply_export_progress_event(
+            &mut self.clips,
+            &mut self.export_banner,
+            &mut self.status_message,
+            evt,
+        );
+    }
+}
+
+fn apply_export_progress_event(
+    clips: &mut [ClipEntry],
+    export_banner: &mut ActiveExportBanner,
+    status_message: &mut Option<String>,
+    evt: ExportProgressEvent,
+) {
+    match evt {
+        ExportProgressEvent::Started {
+            clip_path,
+            queue_index,
+            queue_total,
+            phase,
+            measure_only,
+        } => {
+            *export_banner = ActiveExportBanner {
+                running: true,
+                queue_index,
+                queue_total,
+                clip_name: clip_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                phase,
+                fraction: 0.0,
+                fps: 0.0,
+            };
+            if !measure_only
+                && let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path)
+            {
+                c.export_state = ClipExportState::InProgress;
+            }
+        }
+        ExportProgressEvent::Progress {
+            queue_index,
+            queue_total,
+            phase,
+            fraction,
+            fps,
+            ..
+        } => {
+            export_banner.running = true;
+            export_banner.queue_index = queue_index;
+            export_banner.queue_total = queue_total;
+            export_banner.phase = phase;
+            export_banner.fraction = fraction;
+            export_banner.fps = fps;
+        }
+        ExportProgressEvent::Measured {
+            clip_path,
+            measurement,
+        } => {
+            if let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path) {
+                c.edit.cached_hdr10 = Some(measurement);
+                *status_message = Some(format!(
+                    "{}: MaxCLL {} nits, MaxFALL {} nits",
+                    c.info.file_name, measurement.max_cll, measurement.max_fall
+                ));
+            }
+        }
+        ExportProgressEvent::ClipFinished {
+            clip_path,
+            output_path,
+            measurement,
+        } => {
+            if let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path) {
+                c.edit.cached_hdr10 = Some(measurement);
+                c.export_state = ClipExportState::Done(output_path.clone());
+                *status_message = Some(format!(
+                    "Exported {} (MaxCLL {}, MaxFALL {})",
+                    output_path.display(),
+                    measurement.max_cll,
+                    measurement.max_fall
+                ));
+            }
+        }
+        ExportProgressEvent::ClipFailed { clip_path, error } => {
+            if let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path) {
+                c.export_state = ClipExportState::Failed(error.clone());
+            }
+            *status_message = Some(format!("Export failed: {error}"));
+        }
+        ExportProgressEvent::BatchIdle => {
+            export_banner.running = false;
+            for c in clips {
+                if matches!(
+                    c.export_state,
+                    ClipExportState::Queued | ClipExportState::InProgress
+                ) {
+                    c.export_state = ClipExportState::Idle;
+                }
+            }
+        }
+    }
 }
 
 fn is_video_extension(path: &Path) -> bool {
@@ -669,4 +698,168 @@ fn is_cube_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cube"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use headroom_core::ResolvedColorProfile;
+
+    fn dummy_clip(name: &str) -> ClipEntry {
+        ClipEntry {
+            info: MediaClipInfo {
+                path: PathBuf::from(format!("/clips/{name}")),
+                file_name: name.to_owned(),
+                width: 3840,
+                height: 2160,
+                fps_num: 24,
+                fps_den: 1,
+                duration_sec: 10.0,
+                full_range: false,
+                has_audio: true,
+                detected_profile: ResolvedColorProfile::HdrPqBt2020,
+                global_metadata: Vec::new(),
+            },
+            edit: ClipEditState::default(),
+            selected: false,
+            export_state: ClipExportState::Idle,
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn legacy_settings_with_fast_sampled_maxcll_deserializes() {
+        let json = r#"{
+            "export_dir": "D:\\Exports",
+            "mastering_display": "Rec2020D65_1000_0005",
+            "fast_sampled_maxcll": true
+        }"#;
+        let loaded: AppSettings = serde_json::from_str(json).expect("legacy settings parse");
+        assert_eq!(loaded.export_dir, PathBuf::from(r"D:\Exports"));
+        let reserialized = serde_json::to_string(&loaded).expect("settings serialize");
+        assert!(!reserialized.contains("fast_sampled_maxcll"));
+    }
+
+    #[test]
+    fn export_events_transition_queued_in_progress_done_and_cancel_cleanup() {
+        let mut clips = vec![
+            dummy_clip("A.MP4"),
+            dummy_clip("B.MP4"),
+            dummy_clip("C.MP4"),
+        ];
+        let path_a = clips[0].info.path.clone();
+        let path_b = clips[1].info.path.clone();
+        clips[0].export_state = ClipExportState::Queued;
+        clips[1].export_state = ClipExportState::Queued;
+        clips[2].export_state = ClipExportState::Queued;
+        let mut banner = ActiveExportBanner::default();
+        let mut status = None;
+
+        // Clip A starts export -> InProgress
+        apply_export_progress_event(
+            &mut clips,
+            &mut banner,
+            &mut status,
+            ExportProgressEvent::Started {
+                clip_path: path_a.clone(),
+                queue_index: 0,
+                queue_total: 3,
+                phase: Cow::Borrowed("Measuring MaxCLL / MaxFALL..."),
+                measure_only: false,
+            },
+        );
+        assert_eq!(clips[0].export_state, ClipExportState::InProgress);
+        assert_eq!(clips[1].export_state, ClipExportState::Queued);
+        assert_eq!(clips[2].export_state, ClipExportState::Queued);
+        assert!(banner.running);
+
+        // Clip A finishes -> Done
+        let out_a = PathBuf::from("/exports/A.MP4");
+        apply_export_progress_event(
+            &mut clips,
+            &mut banner,
+            &mut status,
+            ExportProgressEvent::ClipFinished {
+                clip_path: path_a,
+                output_path: out_a.clone(),
+                measurement: Hdr10Measurement {
+                    max_cll: 900,
+                    max_fall: 200,
+                    state_hash: 1,
+                },
+            },
+        );
+        assert_eq!(clips[0].export_state, ClipExportState::Done(out_a.clone()));
+
+        // Clip B starts -> InProgress, then fails on cancel -> Failed; Clip C stays Queued until BatchIdle
+        apply_export_progress_event(
+            &mut clips,
+            &mut banner,
+            &mut status,
+            ExportProgressEvent::Started {
+                clip_path: path_b.clone(),
+                queue_index: 1,
+                queue_total: 3,
+                phase: Cow::Borrowed("Grading & Encoding AV1 UHQ..."),
+                measure_only: false,
+            },
+        );
+        assert_eq!(clips[1].export_state, ClipExportState::InProgress);
+
+        apply_export_progress_event(
+            &mut clips,
+            &mut banner,
+            &mut status,
+            ExportProgressEvent::ClipFailed {
+                clip_path: path_b,
+                error: "Export cancelled".to_owned(),
+            },
+        );
+        assert_eq!(
+            clips[1].export_state,
+            ClipExportState::Failed("Export cancelled".to_owned())
+        );
+
+        // BatchIdle resets unstarted Queued clip C to Idle, keeping Done (A) and Failed (B)
+        apply_export_progress_event(
+            &mut clips,
+            &mut banner,
+            &mut status,
+            ExportProgressEvent::BatchIdle,
+        );
+        assert!(!banner.running);
+        assert_eq!(clips[0].export_state, ClipExportState::Done(out_a));
+        assert_eq!(
+            clips[1].export_state,
+            ClipExportState::Failed("Export cancelled".to_owned())
+        );
+        assert_eq!(clips[2].export_state, ClipExportState::Idle);
+    }
+
+    #[test]
+    fn measure_only_does_not_overwrite_export_state() {
+        let out_a = PathBuf::from("/exports/A.MP4");
+        let mut clips = vec![dummy_clip("A.MP4"), dummy_clip("B.MP4")];
+        clips[0].export_state = ClipExportState::Done(out_a.clone());
+        let paths = [clips[0].info.path.clone(), clips[1].info.path.clone()];
+        let mut banner = ActiveExportBanner::default();
+        let mut status = None;
+
+        for clip_path in paths {
+            apply_export_progress_event(
+                &mut clips,
+                &mut banner,
+                &mut status,
+                ExportProgressEvent::Started {
+                    clip_path,
+                    queue_index: 0,
+                    queue_total: 1,
+                    phase: Cow::Borrowed("Measuring MaxCLL / MaxFALL..."),
+                    measure_only: true,
+                },
+            );
+        }
+        assert_eq!(clips[0].export_state, ClipExportState::Done(out_a));
+        assert_eq!(clips[1].export_state, ClipExportState::Idle);
+    }
 }

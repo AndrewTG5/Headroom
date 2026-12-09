@@ -28,7 +28,6 @@ pub struct ExportTask {
     pub edit: ClipEditState,
     pub export_dir: PathBuf,
     pub mastering_display: MasteringDisplayPreset,
-    pub fast_sampled_maxcll: bool,
     /// When `true`, only measures `MaxCLL`/`MaxFALL` and skips `NVEncC64.exe` encoding.
     pub measure_only: bool,
 }
@@ -40,6 +39,7 @@ pub enum ExportProgressEvent {
         queue_index: usize,
         queue_total: usize,
         phase: Cow<'static, str>,
+        measure_only: bool,
     },
     Progress {
         clip_path: PathBuf,
@@ -118,14 +118,10 @@ impl TrimRange {
     }
 }
 
-enum DecodePlan {
-    Sequential { range: TrimRange, fps: f64 },
-    Sampled { range: TrimRange, step_sec: f64 },
-}
-
 fn spawn_decode_ahead(
     path: PathBuf,
-    plan: DecodePlan,
+    range: TrimRange,
+    fps: f64,
     cancel_flag: Arc<AtomicBool>,
 ) -> (Receiver<anyhow::Result<DecodedYuvFrame>>, JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel(3);
@@ -140,56 +136,30 @@ fn spawn_decode_ahead(
                 }
             };
 
-            match plan {
-                DecodePlan::Sampled { range, step_sec } => {
-                    let mut cur_t = range.start_sec;
-                    while cur_t <= range.end_sec {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        dec.seek_keyframe_before(cur_t);
-                        match dec.decode_next_video_frame() {
-                            Ok(Some(frame)) => {
-                                if tx.send(Ok(frame)).is_err() {
-                                    return;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                let _ = tx.send(Err(e));
-                                return;
-                            }
-                        }
-                        cur_t += step_sec;
-                    }
+            if range.start_sec > 0.005 {
+                dec.seek_keyframe_before(range.start_sec);
+            }
+            let start_tol = 0.5 / fps.max(1.0);
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return;
                 }
-                DecodePlan::Sequential { range, fps } => {
-                    if range.start_sec > 0.005 {
-                        dec.seek_keyframe_before(range.start_sec);
-                    }
-                    let start_tol = 0.5 / fps.max(1.0);
-                    loop {
-                        if cancel_flag.load(Ordering::SeqCst) {
+                match dec.decode_next_video_frame() {
+                    Ok(Some(frame)) => {
+                        if range.has_trim && frame.pts_sec + start_tol < range.start_sec {
+                            continue;
+                        }
+                        if range.has_trim && frame.pts_sec > range.end_sec {
                             return;
                         }
-                        match dec.decode_next_video_frame() {
-                            Ok(Some(frame)) => {
-                                if range.has_trim && frame.pts_sec + start_tol < range.start_sec {
-                                    continue;
-                                }
-                                if range.has_trim && frame.pts_sec > range.end_sec {
-                                    return;
-                                }
-                                if tx.send(Ok(frame)).is_err() {
-                                    return;
-                                }
-                            }
-                            Ok(None) => return,
-                            Err(e) => {
-                                let _ = tx.send(Err(e));
-                                return;
-                            }
+                        if tx.send(Ok(frame)).is_err() {
+                            return;
                         }
+                    }
+                    Ok(None) => return,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
                     }
                 }
             }
@@ -340,23 +310,17 @@ fn execute_single_task(
 
     // Pass 1: Reuse valid cached MaxCLL/MaxFALL if grade + trim match, otherwise measure on GPU
     let measurement = match task.edit.cached_hdr10 {
-        Some(cached)
-            if !task.measure_only
-                && cached.state_hash == state_hash
-                && (!cached.sampled || task.fast_sampled_maxcll) =>
-        {
-            cached
-        }
+        Some(cached) if !task.measure_only && cached.state_hash == state_hash => cached,
         _ => {
             let m = measure_clip_hdr10_on_gpu(
                 gpu,
                 &task.clip,
                 &task.edit.grade,
                 range,
-                task.fast_sampled_maxcll,
                 state_hash,
                 queue_index,
                 queue_total,
+                task.measure_only,
                 emitter,
                 cancel_flag,
             )?;
@@ -403,6 +367,7 @@ fn execute_single_task(
             queue_index,
             queue_total,
             phase: Cow::Borrowed("Extracting trimmed PCM audio..."),
+            measure_only: false,
         });
         if extract_trimmed_wav(&task.clip.path, range.start_sec, range.end_sec, &temp_wav)? {
             temp_wav_cleanup = Some(temp_wav.clone());
@@ -490,49 +455,28 @@ fn measure_clip_hdr10_on_gpu(
     clip: &MediaClipInfo,
     grade: &GradeParams,
     range: TrimRange,
-    fast_sampled: bool,
     state_hash: u64,
     queue_index: usize,
     queue_total: usize,
+    measure_only: bool,
     emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<Hdr10Measurement> {
     let span_sec = range.span_sec();
-    let use_sampled = fast_sampled && span_sec > 3.0;
-    let phase: Cow<'static, str> = if use_sampled {
-        Cow::Borrowed("Measuring MaxCLL / MaxFALL (Sampled)...")
-    } else {
-        Cow::Borrowed("Measuring MaxCLL / MaxFALL...")
-    };
+    let phase: Cow<'static, str> = Cow::Borrowed("Measuring MaxCLL / MaxFALL...");
     emitter.send(ExportProgressEvent::Started {
         clip_path: clip.path.clone(),
         queue_index,
         queue_total,
         phase: phase.clone(),
+        measure_only,
     });
 
-    let (plan, est_total, progress_stride) = if use_sampled {
-        let step_sec = 0.25_f64;
-        let total_samples = ((span_sec / step_sec).ceil() as u64).max(1);
-        (
-            DecodePlan::Sampled { range, step_sec },
-            total_samples,
-            1_u64,
-        )
-    } else {
-        let est_frames = ((span_sec * clip.fps()).round() as u64).max(1);
-        (
-            DecodePlan::Sequential {
-                range,
-                fps: clip.fps(),
-            },
-            est_frames,
-            12_u64,
-        )
-    };
+    let est_total = ((span_sec * clip.fps()).round() as u64).max(1);
+    let progress_stride = 12_u64;
 
     let (frame_rx, dec_handle) =
-        spawn_decode_ahead(clip.path.clone(), plan, Arc::clone(cancel_flag));
+        spawn_decode_ahead(clip.path.clone(), range, clip.fps(), Arc::clone(cancel_flag));
 
     // Reset GPU-side running (MaxCLL, MaxFALL) accumulator once before scanning all frames
     let mut reset_enc = gpu
@@ -574,13 +518,12 @@ fn measure_clip_hdr10_on_gpu(
             count += 1;
             if count.is_multiple_of(progress_stride) {
                 let elapsed = t0.elapsed().as_secs_f32().max(0.001);
-                let max_frac = if use_sampled { 1.0 } else { 0.99 };
                 emitter.send(ExportProgressEvent::Progress {
                     clip_path: clip.path.clone(),
                     queue_index,
                     queue_total,
                     phase: phase.clone(),
-                    fraction: (count as f32 / est_total as f32).clamp(0.0, max_frac),
+                    fraction: (count as f32 / est_total as f32).clamp(0.0, 0.99),
                     fps: count as f32 / elapsed,
                 });
             }
@@ -600,7 +543,6 @@ fn measure_clip_hdr10_on_gpu(
         max_cll: cll_u16,
         max_fall: fall_u16,
         state_hash,
-        sampled: fast_sampled,
     })
 }
 
@@ -619,6 +561,7 @@ fn run_nvencc_avhw_fast_path(
         queue_index,
         queue_total,
         phase: phase.clone(),
+        measure_only: false,
     });
 
     let mut cmd = Command::new(nvencc_bin);
@@ -687,6 +630,7 @@ fn run_nvencc_graded_p010_pipe(
         queue_index,
         queue_total,
         phase: phase.clone(),
+        measure_only: false,
     });
 
     let mut cmd = Command::new(nvencc_bin);
@@ -724,10 +668,8 @@ fn run_nvencc_graded_p010_pipe(
 
     let (frame_rx, dec_handle) = spawn_decode_ahead(
         clip.path.clone(),
-        DecodePlan::Sequential {
-            range,
-            fps: clip.fps(),
-        },
+        range,
+        clip.fps(),
         Arc::clone(cancel_flag),
     );
 

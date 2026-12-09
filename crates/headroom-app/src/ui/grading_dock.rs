@@ -63,11 +63,10 @@ pub fn draw_right_grading_dock(
                     ui.horizontal(|ui| {
                         match valid_meta {
                             Some(m) => {
-                                let tag = if m.sampled { " (sampled)" } else { "" };
                                 ui.label(
                                     RichText::new(format!(
-                                        "Clip MaxCLL: {} | MaxFALL: {}{}",
-                                        m.max_cll, m.max_fall, tag
+                                        "Clip MaxCLL: {} | MaxFALL: {}",
+                                        m.max_cll, m.max_fall
                                     ))
                                     .size(11.5)
                                     .color(Color32::from_rgb(125, 215, 145)),
@@ -386,16 +385,6 @@ pub fn draw_right_grading_dock(
                             }
                         }
                     });
-
-                if ui
-                    .checkbox(
-                        &mut state.settings.fast_sampled_maxcll,
-                        "Fast sampled MaxCLL scan (long clips)",
-                    )
-                    .changed()
-                {
-                    state.settings.save();
-                }
 
                 ui.add_space(6.0);
 

@@ -183,6 +183,11 @@ pub fn draw_bottom_dock(
                                         ClipExportState::Queued => {
                                             ("Queued", Color32::from_rgb(235, 195, 100), None)
                                         }
+                                        ClipExportState::InProgress => (
+                                            "In Progress",
+                                            Color32::from_rgb(100, 185, 245),
+                                            None,
+                                        ),
                                         ClipExportState::Done(p) => (
                                             "Exported",
                                             Color32::from_rgb(115, 225, 140),
@@ -195,9 +200,19 @@ pub fn draw_bottom_dock(
                                         ),
                                     };
                                 if !status_str.is_empty() {
+                                    let font = FontId::proportional(9.5);
+                                    let text_w = painter
+                                        .layout_no_wrap(
+                                            status_str.to_owned(),
+                                            font.clone(),
+                                            status_col,
+                                        )
+                                        .size()
+                                        .x;
+                                    let pill_w = (text_w + 10.0).max(44.0);
                                     let st_rect = Rect::from_min_size(
-                                        Pos2::new(rect.right() - 56.0, rect.top() + 5.0),
-                                        Vec2::new(51.0, 15.0),
+                                        Pos2::new(rect.right() - 5.0 - pill_w, rect.top() + 5.0),
+                                        Vec2::new(pill_w, 15.0),
                                     );
                                     painter.rect_filled(
                                         st_rect,
@@ -208,7 +223,7 @@ pub fn draw_bottom_dock(
                                         st_rect.center(),
                                         Align2::CENTER_CENTER,
                                         status_str,
-                                        FontId::proportional(9.5),
+                                        font,
                                         status_col,
                                     );
                                 }

@@ -159,7 +159,6 @@ mod tests {
                 max_cll: 942,
                 max_fall: 187,
                 state_hash: 42,
-                sampled: false,
             },
         };
         let args = job.build_nvencc_args();
@@ -206,7 +205,6 @@ mod tests {
                 max_cll: 942,
                 max_fall: 187,
                 state_hash: 42,
-                sampled: false,
             },
         };
         let args = job.build_nvencc_args();
@@ -236,7 +234,6 @@ mod tests {
                 max_cll: 1450,
                 max_fall: 310,
                 state_hash: 99,
-                sampled: false,
             },
         };
         let args = job.build_nvencc_args();

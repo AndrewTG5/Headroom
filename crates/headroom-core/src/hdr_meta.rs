@@ -75,8 +75,6 @@ pub struct Hdr10Measurement {
     pub max_fall: u16,
     /// Hash of `GradeParams` + trim frame range used when this measurement was computed.
     pub state_hash: u64,
-    /// Whether this measurement was stride-sampled (`true`) or full-frame exact (`false`).
-    pub sampled: bool,
 }
 
 impl Hdr10Measurement {

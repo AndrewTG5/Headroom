@@ -29,7 +29,7 @@ While `ffmpeg`'s hardware `av1_nvenc` wrapper struggles to emit HDR10 static met
   - GPU-computed 256-bin **ST.2084 PQ RGB + Luminance Histogram** with vertical nit reference markers (`100`, `203` SDR diffuse white, `1k`, `4k`, `10k` nits).
   - Live per-frame `Peak` and `FALL` nit readouts, plus toggleable animated highlight clipping zebras with a customizable nit threshold.
 - **GPU `MaxCLL` / `MaxFALL` Analysis & Hardware AV1 UHQ Batch Export**
-  - Parallel GPU workgroup reduction computes exact CTA-861.3 `MaxCLL` and `MaxFALL` across all frames in the trimmed range (`~8 bytes/frame` readback), with an optional fast-sampled scan for long clips.
+  - Parallel GPU workgroup reduction computes exact CTA-861.3 `MaxCLL` and `MaxFALL` across all frames in the trimmed range (`~8 bytes/frame` readback).
   - Encodes **10-bit AV1** (`--preset p7 --tune uhq --qvbr 24 --multipass 2pass-full`) + **320 kbps Opus** audio via `NVEncC64.exe`:
     - **Graded / Trimmed Path**: GPU packs 10-bit `BT.2020nc` `P010LE` frames (`chromaloc=topleft`) into double-buffered staging memory and streams raw `P010` directly to `NVEncC64.exe`, forwarding source MP4 global metadata tags.
     - **Untouched HDR PQ Fast Path**: Ungraded, untrimmed HDR PQ clips in a batch still receive exact GPU-measured `--max-cll` metadata and then encode VRAM-to-VRAM via `NVEncC64.exe --avhw`.
