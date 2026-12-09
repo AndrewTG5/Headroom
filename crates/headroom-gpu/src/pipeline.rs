@@ -11,6 +11,29 @@ use wgpu::util::DeviceExt as _;
 
 use crate::frame::{DecodedYuvFrame, ScopeSnapshot, YuvPixelFormat};
 
+const GRADE_WGSL: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/grade.wgsl"),
+);
+const HIST_WGSL: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/histogram.wgsl"),
+);
+const REDUCE_WGSL: &str = include_str!("shaders/maxcll_reduce.wgsl");
+const PACK_WGSL: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/pack_p010.wgsl"),
+);
+const PRESENT_WGSL: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/present.wgsl"),
+);
+const PROBE_WGSL: &str = include_str!("shaders/probe_pixel.wgsl");
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct GradeUniformsGpu {
@@ -40,6 +63,11 @@ struct GradeUniformsGpu {
     vibrance: f32,
     saturation: f32,
     peak_rolloff_nits: f32,
+
+    tonal_zones_active: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -80,24 +108,24 @@ struct ProbeParamsGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct PresentUniformsGpu {
-    pub bt2020_to_scrgb_col0: [f32; 4],
-    pub bt2020_to_scrgb_col1: [f32; 4],
-    pub bt2020_to_scrgb_col2: [f32; 4],
-    pub ndc_rect: [f32; 4],
-    pub uv_rect: [f32; 4],
-    pub sdr_white_scale: f32,
-    pub show_zebras: u32,
-    pub zebra_nits: f32,
-    pub frame_index: u32,
-    pub show_false_color: u32,
-    pub show_shadow_clip: u32,
-    pub show_highlight_clip: u32,
-    pub nearest_filter: u32,
-    pub clip_ceiling_nits: f32,
-    pub shadow_crush_nits: f32,
-    pub tex_width: u32,
-    pub tex_height: u32,
+struct PresentUniformsGpu {
+    bt2020_to_scrgb_col0: [f32; 4],
+    bt2020_to_scrgb_col1: [f32; 4],
+    bt2020_to_scrgb_col2: [f32; 4],
+    ndc_rect: [f32; 4],
+    uv_rect: [f32; 4],
+    sdr_white_scale: f32,
+    show_zebras: u32,
+    zebra_nits: f32,
+    frame_index: u32,
+    show_false_color: u32,
+    show_shadow_clip: u32,
+    show_highlight_clip: u32,
+    nearest_filter: u32,
+    clip_ceiling_nits: f32,
+    shadow_crush_nits: f32,
+    tex_width: u32,
+    tex_height: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +144,25 @@ pub struct PresentViewOptions {
     pub frame_index: u32,
 }
 
+/// Handle representing an in-flight asynchronous `P010LE` staging buffer mapping.
+/// Automatically unmaps the staging buffer if dropped before `finish_p010_readback`.
+pub struct P010ReadbackTicket {
+    buffer: wgpu::Buffer,
+    byte_len: usize,
+    submission_index: wgpu::SubmissionIndex,
+    rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    unmapped: bool,
+}
+
+impl Drop for P010ReadbackTicket {
+    fn drop(&mut self) {
+        if !self.unmapped {
+            self.buffer.unmap();
+            self.unmapped = true;
+        }
+    }
+}
+
 struct CachedFrameTextures {
     width: u32,
     height: u32,
@@ -127,13 +174,18 @@ struct CachedFrameTextures {
     v_tex: wgpu::Texture,
     v_view: wgpu::TextureView,
     _graded_tex: wgpu::Texture,
-    graded_storage_view: wgpu::TextureView,
-    graded_sample_view: wgpu::TextureView,
+    graded_view: wgpu::TextureView,
     reduce_num_wg: u32,
-    reduce_partial_buf: wgpu::Buffer,
+    _reduce_partial_buf: wgpu::Buffer,
     p010_gpu_buf: wgpu::Buffer,
     p010_staging_bufs: [wgpu::Buffer; 2],
     p010_byte_len: usize,
+    grade_bg: wgpu::BindGroup,
+    hist_bg: wgpu::BindGroup,
+    reduce_bg: wgpu::BindGroup,
+    pack_bg: wgpu::BindGroup,
+    probe_bg: wgpu::BindGroup,
+    present_video_bg: Option<wgpu::BindGroup>,
 }
 
 /// Core GPU engine encapsulating all WGSL compute and HDR presentation pipelines.
@@ -157,6 +209,8 @@ pub struct GpuGradingEngine {
     reduce_uniform_buf: wgpu::Buffer,
     reduce_final_gpu_buf: wgpu::Buffer,
     reduce_staging_buf: wgpu::Buffer,
+    reduce_accum_gpu_buf: wgpu::Buffer,
+    reduce_accum_staging_buf: wgpu::Buffer,
 
     pack_bgl: wgpu::BindGroupLayout,
     pack_pipeline: wgpu::ComputePipeline,
@@ -173,6 +227,7 @@ pub struct GpuGradingEngine {
     present_ui_pipeline: Option<wgpu::RenderPipeline>,
     present_uniform_buf: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
+    cached_ui_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 
     lut_buf: wgpu::Buffer,
     lut_size: u32,
@@ -181,7 +236,6 @@ pub struct GpuGradingEngine {
     has_lut: bool,
 
     frame_cache: Option<CachedFrameTextures>,
-    upload_scratch: Vec<u8>,
 }
 
 impl GpuGradingEngine {
@@ -192,28 +246,11 @@ impl GpuGradingEngine {
         queue: wgpu::Queue,
         surface_format: Option<wgpu::TextureFormat>,
     ) -> Self {
-        let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("grade.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/grade.wgsl"))),
-        });
-        let hist_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("histogram.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shaders/histogram.wgsl"
-            ))),
-        });
-        let reduce_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("maxcll_reduce.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shaders/maxcll_reduce.wgsl"
-            ))),
-        });
-        let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pack_p010.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shaders/pack_p010.wgsl"
-            ))),
-        });
+        let grade_shader = create_shader(&device, "grade.wgsl", GRADE_WGSL);
+        let hist_shader = create_shader(&device, "histogram.wgsl", HIST_WGSL);
+        let reduce_shader = create_shader(&device, "maxcll_reduce.wgsl", REDUCE_WGSL);
+        let pack_shader = create_shader(&device, "pack_p010.wgsl", PACK_WGSL);
+        let probe_shader = create_shader(&device, "probe_pixel.wgsl", PROBE_WGSL);
 
         // --- Grade Pipeline ---
         let grade_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -236,25 +273,9 @@ impl GpuGradingEngine {
                 },
             ],
         });
-        let grade_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("grade_pl"),
-            bind_group_layouts: &[Some(&grade_bgl)],
-            immediate_size: 0,
-        });
-        let grade_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("grade_pipeline"),
-            layout: Some(&grade_pl),
-            module: &grade_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let grade_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("grade_uniform_buf"),
-            size: core::mem::size_of::<GradeUniformsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let grade_pipeline =
+            create_compute_pipeline(&device, "grade_pipeline", &grade_shader, "main", &grade_bgl);
+        let grade_uniform_buf = create_uniform_buffer::<GradeUniformsGpu>(&device, "grade_uniform_buf");
 
         // --- Histogram Pipeline ---
         let hist_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -265,40 +286,12 @@ impl GpuGradingEngine {
                 storage_bgl_entry(2, false),
             ],
         });
-        let hist_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("hist_pl"),
-            bind_group_layouts: &[Some(&hist_bgl)],
-            immediate_size: 0,
-        });
-        let hist_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("hist_pipeline"),
-            layout: Some(&hist_pl),
-            module: &hist_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let hist_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hist_uniform_buf"),
-            size: core::mem::size_of::<HistParamsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let hist_pipeline =
+            create_compute_pipeline(&device, "hist_pipeline", &hist_shader, "main", &hist_bgl);
+        let hist_uniform_buf = create_uniform_buffer::<HistParamsGpu>(&device, "hist_uniform_buf");
         let hist_byte_size = (1024 * core::mem::size_of::<u32>()) as u64;
-        let hist_gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hist_gpu_buf"),
-            size: hist_byte_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let hist_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hist_staging_buf"),
-            size: hist_byte_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let (hist_gpu_buf, hist_staging_buf) =
+            create_readback_pair(&device, "hist", hist_byte_size, true);
 
         // --- MaxCLL / MaxFALL Reduction Pipelines ---
         let reduce_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -308,48 +301,29 @@ impl GpuGradingEngine {
                 float_tex_bgl_entry(1, wgpu::ShaderStages::COMPUTE, false),
                 storage_bgl_entry(2, false),
                 storage_bgl_entry(3, false),
+                storage_bgl_entry(4, false),
             ],
         });
-        let reduce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("reduce_pl"),
-            bind_group_layouts: &[Some(&reduce_bgl)],
-            immediate_size: 0,
-        });
-        let reduce_wg_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("reduce_wg_pipeline"),
-            layout: Some(&reduce_pl),
-            module: &reduce_shader,
-            entry_point: Some("reduce_workgroups"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let reduce_final_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("reduce_final_pipeline"),
-                layout: Some(&reduce_pl),
-                module: &reduce_shader,
-                entry_point: Some("reduce_final"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let reduce_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reduce_uniform_buf"),
-            size: core::mem::size_of::<ReduceParamsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let reduce_final_gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reduce_final_gpu_buf"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let reduce_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reduce_staging_buf"),
-            size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let reduce_wg_pipeline = create_compute_pipeline(
+            &device,
+            "reduce_wg_pipeline",
+            &reduce_shader,
+            "reduce_workgroups",
+            &reduce_bgl,
+        );
+        let reduce_final_pipeline = create_compute_pipeline(
+            &device,
+            "reduce_final_pipeline",
+            &reduce_shader,
+            "reduce_final",
+            &reduce_bgl,
+        );
+        let reduce_uniform_buf =
+            create_uniform_buffer::<ReduceParamsGpu>(&device, "reduce_uniform_buf");
+        let (reduce_final_gpu_buf, reduce_staging_buf) =
+            create_readback_pair(&device, "reduce_final", 16, false);
+        let (reduce_accum_gpu_buf, reduce_accum_staging_buf) =
+            create_readback_pair(&device, "reduce_accum", 16, true);
 
         // --- P010LE Pack Pipeline ---
         let pack_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -360,33 +334,28 @@ impl GpuGradingEngine {
                 storage_bgl_entry(2, false),
             ],
         });
-        let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pack_pl"),
-            bind_group_layouts: &[Some(&pack_bgl)],
-            immediate_size: 0,
+        let pack_pipeline =
+            create_compute_pipeline(&device, "pack_pipeline", &pack_shader, "main", &pack_bgl);
+        let pack_uniform_buf = create_uniform_buffer::<PackParamsGpu>(&device, "pack_uniform_buf");
+
+        // --- 1-Pixel Cursor Loupe Probe Pipeline ---
+        let probe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("probe_bgl"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::COMPUTE),
+                float_tex_bgl_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_bgl_entry(2, false),
+            ],
         });
-        let pack_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("pack_pipeline"),
-            layout: Some(&pack_pl),
-            module: &pack_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pack_uniform_buf"),
-            size: core::mem::size_of::<PackParamsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let probe_pipeline =
+            create_compute_pipeline(&device, "probe_pipeline", &probe_shader, "main", &probe_bgl);
+        let probe_uniform_buf =
+            create_uniform_buffer::<ProbeParamsGpu>(&device, "probe_uniform_buf");
+        let (probe_gpu_buf, probe_staging_buf) = create_readback_pair(&device, "probe", 16, false);
 
         // --- Optional Window Present + UI Composite Render Pipelines ---
-        let present_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("present_uniform_buf"),
-            size: core::mem::size_of::<PresentUniformsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let present_uniform_buf =
+            create_uniform_buffer::<PresentUniformsGpu>(&device, "present_uniform_buf");
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -399,13 +368,7 @@ impl GpuGradingEngine {
 
         let (present_bgl, present_video_pipeline, present_ui_pipeline) =
             if let Some(target_format) = surface_format {
-                let present_shader =
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("present.wgsl"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                            "shaders/present.wgsl"
-                        ))),
-                    });
+                let present_shader = create_shader(&device, "present.wgsl", PRESENT_WGSL);
                 let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("present_bgl"),
                     entries: &[
@@ -422,64 +385,26 @@ impl GpuGradingEngine {
                         },
                     ],
                 });
-                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("present_pl"),
-                    bind_group_layouts: &[Some(&bgl)],
-                    immediate_size: 0,
-                });
-
-                let video_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("present_video_pipeline"),
-                    layout: Some(&pl),
-                    vertex: wgpu::VertexState {
-                        module: &present_shader,
-                        entry_point: Some("vs_video"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &present_shader,
-                        entry_point: Some("fs_video"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target_format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
-
-                let ui_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("present_ui_pipeline"),
-                    layout: Some(&pl),
-                    vertex: wgpu::VertexState {
-                        module: &present_shader,
-                        entry_point: Some("vs_fullscreen"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &present_shader,
-                        entry_point: Some("fs_ui_composite"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target_format,
-                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
-
+                let video_pipe = create_present_render_pipeline(
+                    &device,
+                    "present_video_pipeline",
+                    &present_shader,
+                    &bgl,
+                    "vs_video",
+                    "fs_video",
+                    target_format,
+                    None,
+                );
+                let ui_pipe = create_present_render_pipeline(
+                    &device,
+                    "present_ui_pipeline",
+                    &present_shader,
+                    &bgl,
+                    "vs_fullscreen",
+                    "fs_ui_composite",
+                    target_format,
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                );
                 (Some(bgl), Some(video_pipe), Some(ui_pipe))
             } else {
                 (None, None, None)
@@ -491,53 +416,6 @@ impl GpuGradingEngine {
             label: Some("dummy_lut_buf"),
             contents: bytemuck::cast_slice(&dummy_lut.table_rgba),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-
-        // --- 1-Pixel Cursor Loupe Probe Pipeline ---
-        let probe_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("probe_pixel.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                "shaders/probe_pixel.wgsl"
-            ))),
-        });
-        let probe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("probe_bgl"),
-            entries: &[
-                uniform_bgl_entry(0, wgpu::ShaderStages::COMPUTE),
-                float_tex_bgl_entry(1, wgpu::ShaderStages::COMPUTE, false),
-                storage_bgl_entry(2, false),
-            ],
-        });
-        let probe_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("probe_pl"),
-            bind_group_layouts: &[Some(&probe_bgl)],
-            immediate_size: 0,
-        });
-        let probe_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("probe_pipeline"),
-            layout: Some(&probe_pl),
-            module: &probe_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let probe_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("probe_uniform_buf"),
-            size: core::mem::size_of::<ProbeParamsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let probe_gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("probe_gpu_buf"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let probe_staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("probe_staging_buf"),
-            size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         Self {
@@ -557,6 +435,8 @@ impl GpuGradingEngine {
             reduce_uniform_buf,
             reduce_final_gpu_buf,
             reduce_staging_buf,
+            reduce_accum_gpu_buf,
+            reduce_accum_staging_buf,
             pack_bgl,
             pack_pipeline,
             pack_uniform_buf,
@@ -570,13 +450,13 @@ impl GpuGradingEngine {
             present_ui_pipeline,
             present_uniform_buf,
             linear_sampler,
+            cached_ui_bg: None,
             lut_buf,
             lut_size: 2,
             lut_domain_min: [0.0; 3],
             lut_domain_max: [1.0; 3],
             has_lut: false,
             frame_cache: None,
-            upload_scratch: Vec::new(),
         }
     }
 
@@ -594,6 +474,22 @@ impl GpuGradingEngine {
             self.lut_domain_min = lut.domain_min;
             self.lut_domain_max = lut.domain_max;
             self.has_lut = true;
+
+            if let Some(cache) = &mut self.frame_cache {
+                cache.grade_bg = create_bind_group(
+                    &self.device,
+                    "grade_bg",
+                    &self.grade_bgl,
+                    &[
+                        self.grade_uniform_buf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&cache.y_view),
+                        wgpu::BindingResource::TextureView(&cache.u_view),
+                        wgpu::BindingResource::TextureView(&cache.v_view),
+                        self.lut_buf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&cache.graded_view),
+                    ],
+                );
+            }
         } else {
             self.has_lut = false;
         }
@@ -650,6 +546,11 @@ impl GpuGradingEngine {
                 | wgpu::TextureUsages::COPY_SRC,
         );
 
+        let y_view = y_tex.create_view(&Default::default());
+        let u_view = u_tex.create_view(&Default::default());
+        let v_view = v_tex.create_view(&Default::default());
+        let graded_view = graded_tex.create_view(&Default::default());
+
         let wg_x = width.div_ceil(32);
         let wg_y = height.div_ceil(32);
         let reduce_num_wg = (wg_x * wg_y).max(1);
@@ -681,74 +582,122 @@ impl GpuGradingEngine {
             })
         };
 
+        let grade_bg = create_bind_group(
+            &self.device,
+            "grade_bg",
+            &self.grade_bgl,
+            &[
+                self.grade_uniform_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&y_view),
+                wgpu::BindingResource::TextureView(&u_view),
+                wgpu::BindingResource::TextureView(&v_view),
+                self.lut_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&graded_view),
+            ],
+        );
+        let hist_bg = create_bind_group(
+            &self.device,
+            "hist_bg",
+            &self.hist_bgl,
+            &[
+                self.hist_uniform_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&graded_view),
+                self.hist_gpu_buf.as_entire_binding(),
+            ],
+        );
+        let reduce_bg = create_bind_group(
+            &self.device,
+            "reduce_bg",
+            &self.reduce_bgl,
+            &[
+                self.reduce_uniform_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&graded_view),
+                reduce_partial_buf.as_entire_binding(),
+                self.reduce_final_gpu_buf.as_entire_binding(),
+                self.reduce_accum_gpu_buf.as_entire_binding(),
+            ],
+        );
+        let pack_bg = create_bind_group(
+            &self.device,
+            "pack_bg",
+            &self.pack_bgl,
+            &[
+                self.pack_uniform_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&graded_view),
+                p010_gpu_buf.as_entire_binding(),
+            ],
+        );
+        let probe_bg = create_bind_group(
+            &self.device,
+            "probe_bg",
+            &self.probe_bgl,
+            &[
+                self.probe_uniform_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&graded_view),
+                self.probe_gpu_buf.as_entire_binding(),
+            ],
+        );
+        let present_video_bg = self.present_bgl.as_ref().map(|bgl| {
+            create_bind_group(
+                &self.device,
+                "present_video_bg",
+                bgl,
+                &[
+                    self.present_uniform_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&graded_view),
+                    wgpu::BindingResource::Sampler(&self.linear_sampler),
+                ],
+            )
+        });
+
         self.frame_cache = Some(CachedFrameTextures {
             width,
             height,
             format,
-            y_view: y_tex.create_view(&Default::default()),
             y_tex,
-            u_view: u_tex.create_view(&Default::default()),
+            y_view,
             u_tex,
-            v_view: v_tex.create_view(&Default::default()),
+            u_view,
             v_tex,
-            graded_storage_view: graded_tex.create_view(&Default::default()),
-            graded_sample_view: graded_tex.create_view(&Default::default()),
+            v_view,
             _graded_tex: graded_tex,
+            graded_view,
             reduce_num_wg,
-            reduce_partial_buf,
+            _reduce_partial_buf: reduce_partial_buf,
             p010_gpu_buf,
             p010_staging_bufs: [mk_staging(0), mk_staging(1)],
             p010_byte_len,
+            grade_bg,
+            hist_bg,
+            reduce_bg,
+            pack_bg,
+            probe_bg,
+            present_video_bg,
         });
     }
 
-    /// Uploads a decoded YUV frame into the cached `R16Uint` / `Rg16Uint` GPU textures.
+    /// Uploads a decoded YUV frame into the cached `R16Uint` / `Rg16Uint` GPU textures
+    /// directly using each plane's native row stride (no CPU repacking or padding copy).
     pub fn upload_frame(&mut self, frame: &DecodedYuvFrame) {
         self.ensure_frame_textures(frame.width, frame.height, frame.format);
         let (cw, ch) = frame.format.chroma_dimensions(frame.width, frame.height);
+        let cache = self.frame_cache.as_ref().unwrap();
 
-        // Borrow split fields safely
-        let mut scratch = std::mem::take(&mut self.upload_scratch);
-        {
-            let cache = self.frame_cache.as_ref().unwrap();
-            write_plane_aligned(
-                &self.queue,
-                &cache.y_tex,
-                &frame.y_plane,
-                frame.width,
-                frame.height,
-                2,
-                &mut scratch,
-            );
+        let (y_bytes, y_stride) = frame.plane(0);
+        write_plane(&self.queue, &cache.y_tex, y_bytes, y_stride, frame.width, frame.height, 2);
 
-            let u_bpp = if frame.format.is_semi_planar() { 4 } else { 2 };
-            write_plane_aligned(
-                &self.queue,
-                &cache.u_tex,
-                &frame.u_plane,
-                cw,
-                ch,
-                u_bpp,
-                &mut scratch,
-            );
+        let u_bpp = if frame.format.is_semi_planar() { 4 } else { 2 };
+        let (u_bytes, u_stride) = frame.plane(1);
+        write_plane(&self.queue, &cache.u_tex, u_bytes, u_stride, cw, ch, u_bpp);
 
-            if !frame.format.is_semi_planar() {
-                write_plane_aligned(
-                    &self.queue,
-                    &cache.v_tex,
-                    &frame.v_plane,
-                    cw,
-                    ch,
-                    2,
-                    &mut scratch,
-                );
-            }
+        if !frame.format.is_semi_planar() {
+            let (v_bytes, v_stride) = frame.plane(2);
+            write_plane(&self.queue, &cache.v_tex, v_bytes, v_stride, cw, ch, 2);
         }
-        self.upload_scratch = scratch;
     }
 
     /// Re-runs the grading shader on the currently uploaded YUV frame (used when dragging sliders
-    /// while paused without re-uploading YUV textures!).
+    /// while paused without re-uploading YUV textures).
     pub fn encode_grade_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -802,53 +751,30 @@ impl GpuGradingEngine {
             vibrance: params.vibrance,
             saturation: params.saturation,
             peak_rolloff_nits: params.peak_rolloff.ceiling_nits().unwrap_or(0.0),
+            tonal_zones_active: u32::from(params.has_tonal_zone_adjustments()),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         self.queue
             .write_buffer(&self.grade_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grade_bg"),
-            layout: &self.grade_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.grade_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&cache.y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&cache.u_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&cache.v_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.lut_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&cache.graded_storage_view),
-                },
-            ],
-        });
 
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("grade_compute_pass"),
             timestamp_writes: None,
         });
         cpass.set_pipeline(&self.grade_pipeline);
-        cpass.set_bind_group(0, &bg, &[]);
+        cpass.set_bind_group(0, &cache.grade_bg, &[]);
         cpass.dispatch_workgroups(cache.width.div_ceil(16), cache.height.div_ceil(16), 1);
         Ok(())
     }
 
     /// Encodes the 256-bin PQ histogram + CTA-861.3 frame light level passes into `encoder`.
-    pub fn encode_scopes_and_light_levels(&self, encoder: &mut wgpu::CommandEncoder, hist_stride: u32) -> anyhow::Result<()> {
+    pub fn encode_scopes_and_light_levels(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        hist_stride: u32,
+    ) -> anyhow::Result<()> {
         let Some(cache) = &self.frame_cache else {
             bail!("No graded frame available for scopes");
         };
@@ -865,32 +791,13 @@ impl GpuGradingEngine {
             .write_buffer(&self.hist_uniform_buf, 0, bytemuck::bytes_of(&hist_params));
         encoder.clear_buffer(&self.hist_gpu_buf, 0, None);
 
-        let hist_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hist_bg"),
-            layout: &self.hist_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.hist_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&cache.graded_sample_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.hist_gpu_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hist_pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.hist_pipeline);
-            cpass.set_bind_group(0, &hist_bg, &[]);
+            cpass.set_bind_group(0, &cache.hist_bg, &[]);
             let sw = cache.width.div_ceil(stride);
             let sh = cache.height.div_ceil(stride);
             cpass.dispatch_workgroups(sw.div_ceil(16), sh.div_ceil(16), 1);
@@ -902,8 +809,34 @@ impl GpuGradingEngine {
         Ok(())
     }
 
-    /// Encodes only the fast 2-pass CTA-861.3 per-frame MaxCLL/MaxFALL reduction (`8 bytes` copy).
-    pub fn encode_light_level_reduction_only(&self, encoder: &mut wgpu::CommandEncoder) -> anyhow::Result<()> {
+    /// Encodes the 2-pass CTA-861.3 per-frame MaxCLL/MaxFALL reduction and copies the `8 bytes`
+    /// result into the single-frame staging buffer.
+    pub fn encode_light_level_reduction_only(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> anyhow::Result<()> {
+        self.encode_light_level_accumulate(encoder)?;
+        encoder.copy_buffer_to_buffer(
+            &self.reduce_final_gpu_buf,
+            0,
+            &self.reduce_staging_buf,
+            0,
+            8,
+        );
+        Ok(())
+    }
+
+    /// Clears the GPU-side running `(MaxCLL, MaxFALL)` accumulator before a multi-frame scan.
+    pub fn reset_light_level_accumulator(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.reduce_accum_gpu_buf, 0, None);
+    }
+
+    /// Encodes the 2-pass CTA-861.3 reduction updating the GPU-side `(MaxCLL, MaxFALL)` accumulator
+    /// without staging a per-frame CPU readback.
+    pub fn encode_light_level_accumulate(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> anyhow::Result<()> {
         let Some(cache) = &self.frame_cache else {
             bail!("No graded frame available for reduction");
         };
@@ -920,50 +853,39 @@ impl GpuGradingEngine {
             bytemuck::bytes_of(&reduce_params),
         );
 
-        let reduce_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("reduce_bg"),
-            layout: &self.reduce_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.reduce_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&cache.graded_sample_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cache.reduce_partial_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.reduce_final_gpu_buf.as_entire_binding(),
-                },
-            ],
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("reduce_pass"),
+            timestamp_writes: None,
         });
+        cpass.set_pipeline(&self.reduce_wg_pipeline);
+        cpass.set_bind_group(0, &cache.reduce_bg, &[]);
+        cpass.dispatch_workgroups(cache.width.div_ceil(32), cache.height.div_ceil(32), 1);
 
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("reduce_pass"),
-                timestamp_writes: None,
+        cpass.set_pipeline(&self.reduce_final_pipeline);
+        cpass.set_bind_group(0, &cache.reduce_bg, &[]);
+        cpass.dispatch_workgroups(1, 1, 1);
+        Ok(())
+    }
+
+    /// Copies and reads back the accumulated `[max_cll_nits, max_fall_nits]` (`8 bytes`) once at
+    /// the end of a multi-frame GPU scan.
+    pub fn read_accumulated_light_levels(&self) -> anyhow::Result<(f32, f32)> {
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("accum_readback_encoder"),
             });
-            cpass.set_pipeline(&self.reduce_wg_pipeline);
-            cpass.set_bind_group(0, &reduce_bg, &[]);
-            cpass.dispatch_workgroups(cache.width.div_ceil(32), cache.height.div_ceil(32), 1);
-
-            cpass.set_pipeline(&self.reduce_final_pipeline);
-            cpass.set_bind_group(0, &reduce_bg, &[]);
-            cpass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(
-            &self.reduce_final_gpu_buf,
+        enc.copy_buffer_to_buffer(
+            &self.reduce_accum_gpu_buf,
             0,
-            &self.reduce_staging_buf,
+            &self.reduce_accum_staging_buf,
             0,
             8,
         );
-        Ok(())
+        self.queue.submit([enc.finish()]);
+        let bytes = map_and_read_bytes(&self.device, &self.reduce_accum_staging_buf, 8)?;
+        let vals: &[f32] = bytemuck::cast_slice(&bytes);
+        Ok((vals[0], vals[1]))
     }
 
     /// Reads back the latest `[frame_peak_nits, frame_avg_nits]` (`8 bytes`) after command submission.
@@ -1005,25 +927,6 @@ impl GpuGradingEngine {
         self.queue
             .write_buffer(&self.probe_uniform_buf, 0, bytemuck::bytes_of(&params));
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("probe_bg"),
-            layout: &self.probe_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.probe_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&cache.graded_sample_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.probe_gpu_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1035,7 +938,7 @@ impl GpuGradingEngine {
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.probe_pipeline);
-            cpass.set_bind_group(0, &bg, &[]);
+            cpass.set_bind_group(0, &cache.probe_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
         enc.copy_buffer_to_buffer(&self.probe_gpu_buf, 0, &self.probe_staging_buf, 0, 16);
@@ -1047,7 +950,11 @@ impl GpuGradingEngine {
     }
 
     /// Encodes `pack_p010.wgsl` and copies into staging slot `slot_idx % 2` for double-buffered export.
-    pub fn encode_pack_p010(&self, encoder: &mut wgpu::CommandEncoder, slot_idx: usize) -> anyhow::Result<usize> {
+    pub fn encode_pack_p010(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot_idx: usize,
+    ) -> anyhow::Result<usize> {
         let Some(cache) = &self.frame_cache else {
             bail!("No graded frame available for P010 packing");
         };
@@ -1063,32 +970,13 @@ impl GpuGradingEngine {
         self.queue
             .write_buffer(&self.pack_uniform_buf, 0, bytemuck::bytes_of(&pack_params));
 
-        let pack_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pack_bg"),
-            layout: &self.pack_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.pack_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&cache.graded_sample_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cache.p010_gpu_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pack_p010_pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.pack_pipeline);
-            cpass.set_bind_group(0, &pack_bg, &[]);
+            cpass.set_bind_group(0, &cache.pack_bg, &[]);
             cpass.dispatch_workgroups((even_w / 2).div_ceil(16), (even_h / 2).div_ceil(16), 1);
         }
 
@@ -1097,7 +985,67 @@ impl GpuGradingEngine {
         Ok(cache.p010_byte_len)
     }
 
-    /// Maps staging slot `slot_idx % 2` and passes the raw `P010LE` slice directly to `writer` without extra heap copies.
+    /// Initiates a non-blocking `map_async(Read)` on staging slot `slot_idx % 2` after submitting
+    /// `submission_index`, allowing the next frame's GPU work to overlap with CPU pipe writes.
+    pub fn begin_p010_readback(
+        &self,
+        slot_idx: usize,
+        submission_index: wgpu::SubmissionIndex,
+    ) -> anyhow::Result<P010ReadbackTicket> {
+        let Some(cache) = &self.frame_cache else {
+            bail!("No frame cache for P010 readback");
+        };
+        let buffer = cache.p010_staging_bufs[slot_idx & 1].clone();
+        let byte_len = cache.p010_byte_len;
+        let (tx, rx) = mpsc::channel();
+        buffer
+            .slice(0..byte_len as u64)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        Ok(P010ReadbackTicket {
+            buffer,
+            byte_len,
+            submission_index,
+            rx,
+            unmapped: false,
+        })
+    }
+
+    /// Waits for `ticket`'s submission to finish, passes the mapped `P010LE` slice directly to
+    /// `writer`, and unmaps the staging buffer.
+    pub fn finish_p010_readback<F>(
+        &self,
+        mut ticket: P010ReadbackTicket,
+        mut writer: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(&[u8]) -> anyhow::Result<()>,
+    {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(ticket.submission_index.clone()),
+                timeout: None,
+            })
+            .context("GPU device poll failed during P010 readback")?;
+        ticket
+            .rx
+            .recv()
+            .context("P010 map_async channel dropped")?
+            .context("Failed to map P010 staging buffer")?;
+        let slice = ticket.buffer.slice(0..ticket.byte_len as u64);
+        let write_res = {
+            let view = slice
+                .get_mapped_range()
+                .context("Failed to get mapped P010 range")?;
+            writer(&view[..ticket.byte_len])
+        };
+        ticket.buffer.unmap();
+        ticket.unmapped = true;
+        write_res
+    }
+
+    /// Synchronously maps staging slot `slot_idx % 2` and passes the raw `P010LE` slice to `writer`.
     pub fn read_packed_p010_into<F>(&self, slot_idx: usize, mut writer: F) -> anyhow::Result<()>
     where
         F: FnMut(&[u8]) -> anyhow::Result<()>,
@@ -1120,20 +1068,20 @@ impl GpuGradingEngine {
         rx.recv()
             .context("P010 map_async channel dropped")?
             .context("Failed to map P010 staging buffer")?;
-        {
+        let res = {
             let view = slice
                 .get_mapped_range()
                 .context("Failed to get mapped P010 range")?;
-            writer(&view[..cache.p010_byte_len])?;
-        }
+            writer(&view[..cache.p010_byte_len])
+        };
         staging.unmap();
-        Ok(())
+        res
     }
 
     /// Renders the HDR `scRGB` video quad (if a frame is loaded) followed by the SDR-scaled `egui` UI texture
     /// onto `surface_view` (`Rgba16Float`).
     pub fn render_hdr_frame_and_ui(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         surface_view: &wgpu::TextureView,
         ui_rgba8_view: &wgpu::TextureView,
@@ -1175,45 +1123,29 @@ impl GpuGradingEngine {
         self.queue
             .write_buffer(&self.present_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let video_bg = self.frame_cache.as_ref().map(|cache| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("present_video_bg"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.present_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&cache.graded_sample_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
+        let rebuild_ui_bg = self
+            .cached_ui_bg
+            .as_ref()
+            .is_none_or(|(cached_view, _)| cached_view != ui_rgba8_view);
+        if rebuild_ui_bg {
+            let ui_bg = create_bind_group(
+                &self.device,
+                "present_ui_bg",
+                bgl,
+                &[
+                    self.present_uniform_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(ui_rgba8_view),
+                    wgpu::BindingResource::Sampler(&self.linear_sampler),
                 ],
-            })
-        });
+            );
+            self.cached_ui_bg = Some((ui_rgba8_view.clone(), ui_bg));
+        }
 
-        let ui_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present_ui_bg"),
-            layout: bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.present_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(ui_rgba8_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-            ],
-        });
+        let ui_bg = &self.cached_ui_bg.as_ref().unwrap().1;
+        let video_bg = self
+            .frame_cache
+            .as_ref()
+            .and_then(|c| c.present_video_bg.as_ref());
 
         let bg_c = 0.010 * f64::from(opts.sdr_white_scale);
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1238,14 +1170,14 @@ impl GpuGradingEngine {
             multiview_mask: None,
         });
 
-        if let Some(vbg) = &video_bg {
+        if let Some(vbg) = video_bg {
             rpass.set_pipeline(video_pipe);
             rpass.set_bind_group(0, vbg, &[]);
             rpass.draw(0..6, 0..1);
         }
 
         rpass.set_pipeline(ui_pipe);
-        rpass.set_bind_group(0, &ui_bg, &[]);
+        rpass.set_bind_group(0, ui_bg, &[]);
         rpass.draw(0..3, 0..1);
         Ok(())
     }
@@ -1253,6 +1185,133 @@ impl GpuGradingEngine {
     pub fn current_frame_dimensions(&self) -> Option<(u32, u32)> {
         self.frame_cache.as_ref().map(|c| (c.width, c.height))
     }
+}
+
+fn create_shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
+    })
+}
+
+fn create_compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    bgl: &wgpu::BindGroupLayout,
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{label}_layout")),
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_present_render_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    bgl: &wgpu::BindGroupLayout,
+    vs_entry: &str,
+    fs_entry: &str,
+    target_format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{label}_layout")),
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vs_entry),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs_entry),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_uniform_buffer<T: Pod>(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: core::mem::size_of::<T>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_readback_pair(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    clearable: bool,
+) -> (wgpu::Buffer, wgpu::Buffer) {
+    let mut gpu_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    if clearable {
+        gpu_usage |= wgpu::BufferUsages::COPY_DST;
+    }
+    let gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("{label}_gpu_buf")),
+        size,
+        usage: gpu_usage,
+        mapped_at_creation: false,
+    });
+    let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("{label}_staging_buf")),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    (gpu_buf, staging_buf)
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    resources: &[wgpu::BindingResource<'_>],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = resources
+        .iter()
+        .enumerate()
+        .map(|(i, res)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: res.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
 }
 
 fn uniform_bgl_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -1311,34 +1370,23 @@ fn storage_bgl_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntr
     }
 }
 
-fn write_plane_aligned(
+fn write_plane(
     queue: &wgpu::Queue,
     tex: &wgpu::Texture,
-    tight_data: &[u8],
+    data: &[u8],
+    stride: usize,
     width: u32,
     height: u32,
     bytes_per_pixel: u32,
-    scratch: &mut Vec<u8>,
 ) {
     let row_bytes = (width * bytes_per_pixel) as usize;
-    if height == 0 || row_bytes == 0 {
+    if height == 0 || row_bytes == 0 || stride < row_bytes {
         return;
     }
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-    let padded_row = row_bytes.div_ceil(align) * align;
-
-    let upload_slice: &[u8] = if padded_row == row_bytes || height == 1 {
-        tight_data
-    } else {
-        scratch.clear();
-        scratch.resize(padded_row * (height as usize), 0);
-        for y in 0..(height as usize) {
-            let src = &tight_data[y * row_bytes..(y + 1) * row_bytes];
-            scratch[y * padded_row..y * padded_row + row_bytes].copy_from_slice(src);
-        }
-        scratch.as_slice()
-    };
-
+    let required_bytes = stride * (height as usize - 1) + row_bytes;
+    if data.len() < required_bytes {
+        return;
+    }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: tex,
@@ -1346,14 +1394,10 @@ fn write_plane_aligned(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        upload_slice,
+        &data[..required_bytes],
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(if height == 1 {
-                row_bytes as u32
-            } else {
-                padded_row as u32
-            }),
+            bytes_per_row: Some(stride as u32),
             rows_per_image: Some(height),
         },
         wgpu::Extent3d {

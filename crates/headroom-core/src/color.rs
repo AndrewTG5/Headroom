@@ -1,7 +1,11 @@
 //! HDR color science: SMPTE ST.2084 (PQ), Canon Log 3, Bradford chromatic adaptation,
 //! Canon Cinema Gamut / BT.2020 / BT.709 / scRGB matrices, and CPU reference grading.
 
-use crate::grade::{GradeParams, ResolvedColorProfile};
+use std::sync::LazyLock;
+
+#[cfg(any(test, feature = "test-ref"))]
+use crate::grade::GradeParams;
+use crate::grade::ResolvedColorProfile;
 
 // SMPTE ST.2084 (PQ) constants
 const PQ_M1: f32 = 2610.0 / 16384.0; // 0.1593017578125
@@ -35,10 +39,10 @@ pub fn nits_to_pq(nits: f32) -> f32 {
 
 // Canon Log 3 piecewise constants (normalized [0, 1] code value <-> scene linear reflection)
 const CLOG3_CUT_LIN: f32 = 0.014;
-const CLOG3_K: f32 = 0.42889912;
+const CLOG3_K: f32 = 0.428_899_1;
 const CLOG3_SCALE: f32 = 14.98325;
 const CLOG3_SLOPE: f32 = 2.3069815;
-const CLOG3_ZERO: f32 = 0.073059361;
+const CLOG3_ZERO: f32 = 0.073_059_36;
 const CLOG3_POS_CV: f32 = CLOG3_SLOPE * CLOG3_CUT_LIN + CLOG3_ZERO; // 0.105357102
 const CLOG3_NEG_CV: f32 = -CLOG3_SLOPE * CLOG3_CUT_LIN + CLOG3_ZERO; // 0.040761620
 const CLOG3_POS_OFF: f32 = 0.06988663;
@@ -139,34 +143,62 @@ pub fn rgb_to_xyz_matrix(r_xy: [f32; 2], g_xy: [f32; 2], b_xy: [f32; 2], w_xy: [
 
 const D65_XY: [f32; 2] = [0.3127, 0.3290];
 
+static BT2020_TO_XYZ: LazyLock<Mat3> =
+    LazyLock::new(|| rgb_to_xyz_matrix([0.708, 0.292], [0.170, 0.797], [0.131, 0.046], D65_XY));
+static BT709_TO_XYZ: LazyLock<Mat3> =
+    LazyLock::new(|| rgb_to_xyz_matrix([0.640, 0.330], [0.300, 0.600], [0.150, 0.060], D65_XY));
+static CINEMA_GAMUT_TO_XYZ: LazyLock<Mat3> =
+    LazyLock::new(|| rgb_to_xyz_matrix([0.740, 0.270], [0.170, 1.140], [0.080, -0.100], D65_XY));
+static DCI_P3_D65_TO_XYZ: LazyLock<Mat3> =
+    LazyLock::new(|| rgb_to_xyz_matrix([0.680, 0.320], [0.265, 0.690], [0.150, 0.060], D65_XY));
+static BT2020_TO_SCRGB: LazyLock<Mat3> =
+    LazyLock::new(|| mat3_mul(mat3_inv(*BT709_TO_XYZ), *BT2020_TO_XYZ));
+static BT2020_TO_P3_D65: LazyLock<Mat3> =
+    LazyLock::new(|| mat3_mul(mat3_inv(*DCI_P3_D65_TO_XYZ), *BT2020_TO_XYZ));
+static CINEMA_GAMUT_TO_BT2020: LazyLock<Mat3> =
+    LazyLock::new(|| mat3_mul(mat3_inv(*BT2020_TO_XYZ), *CINEMA_GAMUT_TO_XYZ));
+static BT709_TO_BT2020: LazyLock<Mat3> =
+    LazyLock::new(|| mat3_mul(mat3_inv(*BT2020_TO_XYZ), *BT709_TO_XYZ));
+static BRADFORD_INV: LazyLock<Mat3> = LazyLock::new(|| mat3_inv(BRADFORD));
+
 /// ITU-R BT.2020 RGB -> XYZ (D65)
 pub fn bt2020_to_xyz() -> Mat3 {
-    rgb_to_xyz_matrix([0.708, 0.292], [0.170, 0.797], [0.131, 0.046], D65_XY)
+    *BT2020_TO_XYZ
 }
 
 /// ITU-R BT.709 / sRGB RGB -> XYZ (D65)
 pub fn bt709_to_xyz() -> Mat3 {
-    rgb_to_xyz_matrix([0.640, 0.330], [0.300, 0.600], [0.150, 0.060], D65_XY)
+    *BT709_TO_XYZ
 }
 
 /// Canon Cinema Gamut RGB -> XYZ (D65)
 pub fn cinema_gamut_to_xyz() -> Mat3 {
-    rgb_to_xyz_matrix([0.740, 0.270], [0.170, 1.140], [0.080, -0.100], D65_XY)
+    *CINEMA_GAMUT_TO_XYZ
 }
 
 /// Display P3 / DCI-P3 D65 RGB -> XYZ (D65)
 pub fn dci_p3_d65_to_xyz() -> Mat3 {
-    rgb_to_xyz_matrix([0.680, 0.320], [0.265, 0.690], [0.150, 0.060], D65_XY)
+    *DCI_P3_D65_TO_XYZ
 }
 
 /// Linear BT.2020 -> Linear BT.709 / sRGB (used for Windows scRGB swapchain output, preserving negative wide-gamut excursions).
 pub fn bt2020_to_scrgb_matrix() -> Mat3 {
-    mat3_mul(mat3_inv(bt709_to_xyz()), bt2020_to_xyz())
+    *BT2020_TO_SCRGB
 }
 
 /// Linear BT.2020 -> Linear Display P3 (D65) for gamut-tier classification.
 pub fn bt2020_to_p3_d65_matrix() -> Mat3 {
-    mat3_mul(mat3_inv(dci_p3_d65_to_xyz()), bt2020_to_xyz())
+    *BT2020_TO_P3_D65
+}
+
+/// Linear Canon Cinema Gamut -> Linear BT.2020.
+pub fn cinema_gamut_to_bt2020_matrix() -> Mat3 {
+    *CINEMA_GAMUT_TO_BT2020
+}
+
+/// Linear BT.709 -> Linear BT.2020.
+pub fn bt709_to_bt2020_matrix() -> Mat3 {
+    *BT709_TO_BT2020
 }
 
 /// Smallest standard color gamut enclosing a linear BT.2020 RGB sample.
@@ -321,7 +353,7 @@ pub fn white_balance_matrix(profile: ResolvedColorProfile, temp: f32, tint: f32)
         ResolvedColorProfile::CLog3Bt709 => bt709_to_xyz(),
     };
     let xyz_to_cam = mat3_inv(cam_to_xyz);
-    let bradford_inv = mat3_inv(BRADFORD);
+    let bradford_inv = *BRADFORD_INV;
 
     // Smooth perceptual LMS cone gain shifts:
     // +temp warms image (boosts L, attenuates S); +tint shifts magenta (attenuates M, boosts L/S)
@@ -363,6 +395,7 @@ pub fn mat3_to_wgsl_cols(m: Mat3) -> [[f32; 4]; 3] {
 }
 
 /// Applies post-LUT HDR trim adjustments in linear BT.2020 nits (CPU reference matching `grade.wgsl`).
+#[cfg(any(test, feature = "test-ref"))]
 pub fn apply_post_lut_hdr_trim(nits_rgb: [f32; 3], params: &GradeParams) -> [f32; 3] {
     // Convert each channel into perceptual PQ [0, 1] for tonal zone shaping
     let mut pq = [
@@ -439,6 +472,7 @@ pub fn apply_post_lut_hdr_trim(nits_rgb: [f32; 3], params: &GradeParams) -> [f32
     out_nits
 }
 
+#[cfg(any(test, feature = "test-ref"))]
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);

@@ -14,20 +14,8 @@ struct PackParams {
 @group(0) @binding(1) var graded_tex: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> p010_words: array<u32>;
 
-const PQ_M1: f32 = 0.1593017578125;
-const PQ_M2: f32 = 78.84375;
-const PQ_C1: f32 = 0.8359375;
-const PQ_C2: f32 = 18.8515625;
-const PQ_C3: f32 = 18.6875;
-
-fn nits_to_pq_vec3(nits: vec3<f32>) -> vec3<f32> {
-    let y = clamp(nits / 10000.0, vec3<f32>(0.0), vec3<f32>(1.0));
-    let ym = pow(y, vec3<f32>(PQ_M1));
-    return pow((vec3<f32>(PQ_C1) + PQ_C2 * ym) / (vec3<f32>(1.0) + PQ_C3 * ym), vec3<f32>(PQ_M2));
-}
-
 fn rgb_pq_to_ycbcr(rgb: vec3<f32>) -> vec3<f32> {
-    let y = 0.2627 * rgb.x + 0.6780 * rgb.y + 0.0593 * rgb.z;
+    let y = dot(BT2100_LUMA, rgb);
     let cb = (rgb.z - y) / 1.8814;
     let cr = (rgb.x - y) / 1.4746;
     return vec3<f32>(y, cb, cr);

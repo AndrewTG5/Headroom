@@ -6,17 +6,26 @@ mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 use headroom_gpu::PresentViewOptions;
+use headroom_media::Waker;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::monitor::MonitorHandle;
 use winit::window::{Theme, Window, WindowId};
 
 use crate::hdr_surface::HdrWindowContext;
 use crate::state::HeadroomState;
+
+#[derive(Debug, Clone, Copy)]
+enum AppWake {
+    Redraw,
+    RepaintAfter(Duration),
+}
 
 struct HeadroomApp {
     egui_ctx: egui::Context,
@@ -24,19 +33,42 @@ struct HeadroomApp {
     hdr_ctx: Option<HdrWindowContext>,
     state: HeadroomState,
     initial_cli_path: Option<PathBuf>,
+    repaint_after: Option<Instant>,
+    last_monitor: Option<MonitorHandle>,
 }
 
 impl HeadroomApp {
-    fn new(initial_cli_path: Option<PathBuf>) -> Self {
+    fn new(initial_cli_path: Option<PathBuf>, proxy: EventLoopProxy<AppWake>) -> Self {
         let egui_ctx = egui::Context::default();
         ui::configure_colorist_theme(&egui_ctx);
+
+        let egui_proxy = proxy.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let evt = if info.delay.is_zero() {
+                AppWake::Redraw
+            } else {
+                AppWake::RepaintAfter(info.delay)
+            };
+            let _ = egui_proxy.send_event(evt);
+        });
+
+        let waker: Waker = Arc::new(move || {
+            let _ = proxy.send_event(AppWake::Redraw);
+        });
+
         Self {
             egui_ctx,
             egui_state: None,
             hdr_ctx: None,
-            state: HeadroomState::new(),
+            state: HeadroomState::new(Some(waker)),
             initial_cli_path,
+            repaint_after: None,
+            last_monitor: None,
         }
+    }
+
+    fn schedule_repaint_after(&mut self, delay: Duration) {
+        schedule_repaint_after(&mut self.repaint_after, delay);
     }
 
     fn render_frame(&mut self) {
@@ -73,6 +105,11 @@ impl HeadroomApp {
         let full_output = self.egui_ctx.run_ui(raw_input, |root_ui| {
             vp_layout = ui::draw_ui(root_ui, state_ref, gpu_ref);
         });
+
+        self.repaint_after = None;
+        if let Some(vp_out) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
+            schedule_repaint_after(&mut self.repaint_after, vp_out.repaint_delay);
+        }
 
         // Apply any slider or hold-to-bypass changes immediately on this exact frame!
         self.state.regrade_if_needed(&mut hdr.gpu);
@@ -170,7 +207,7 @@ impl HeadroomApp {
     }
 }
 
-impl ApplicationHandler for HeadroomApp {
+impl ApplicationHandler<AppWake> for HeadroomApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.hdr_ctx.is_some() {
             return;
@@ -202,6 +239,7 @@ impl ApplicationHandler for HeadroomApp {
 
         match pollster::block_on(HdrWindowContext::new(Arc::clone(&window))) {
             Ok(mut hdr_ctx) => {
+                self.last_monitor = hdr_ctx.window.current_monitor();
                 if let Some(init_path) = self.initial_cli_path.take() {
                     self.state.open_path(&init_path, &mut hdr_ctx.gpu);
                 }
@@ -212,6 +250,19 @@ impl ApplicationHandler for HeadroomApp {
             Err(e) => {
                 tracing::error!("Failed to initialize DX12 HDR context: {e:#}");
                 event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppWake) {
+        match event {
+            AppWake::Redraw => {
+                if let Some(hdr) = &self.hdr_ctx {
+                    hdr.window.request_redraw();
+                }
+            }
+            AppWake::RepaintAfter(delay) => {
+                self.schedule_repaint_after(delay);
             }
         }
     }
@@ -239,10 +290,21 @@ impl ApplicationHandler for HeadroomApp {
                     hdr.window.request_redraw();
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Moved(_) => {
+            WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(hdr) = &mut self.hdr_ctx {
+                    self.last_monitor = hdr.window.current_monitor();
                     hdr.refresh_sdr_white_scale();
                     hdr.window.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(hdr) = &mut self.hdr_ctx {
+                    let cur_mon = hdr.window.current_monitor();
+                    if cur_mon != self.last_monitor {
+                        self.last_monitor = cur_mon;
+                        hdr.refresh_sdr_white_scale();
+                        hdr.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::DroppedFile(path) => {
@@ -260,18 +322,34 @@ impl ApplicationHandler for HeadroomApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(hdr) = &self.hdr_ctx {
-            if self.state.playing || self.state.export_banner.running || self.state.needs_regrade {
+            if self.state.playing || self.state.needs_regrade {
                 hdr.window.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Poll);
+            } else if let Some(when) = self.repaint_after {
+                if when <= Instant::now() {
+                    self.repaint_after = None;
+                    hdr.window.request_redraw();
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(when));
+                }
             } else {
-                // Poll gently every 60ms while paused to catch async seek frames promptly
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    std::time::Instant::now() + std::time::Duration::from_millis(60),
-                ));
-                hdr.window.request_redraw();
+                // Idle: sleep completely until input, egui repaint request, or background media wakeup
+                event_loop.set_control_flow(ControlFlow::Wait);
             }
         }
     }
+}
+
+fn schedule_repaint_after(slot: &mut Option<Instant>, delay: Duration) {
+    if delay >= Duration::from_secs(3600) {
+        return;
+    }
+    let target = Instant::now() + delay;
+    *slot = Some(match *slot {
+        Some(prev) => prev.min(target),
+        None => target,
+    });
 }
 
 fn main() -> anyhow::Result<()> {
@@ -283,8 +361,9 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let initial_cli_path = std::env::args_os().nth(1).map(PathBuf::from);
-    let event_loop = EventLoop::new()?;
-    let mut app = HeadroomApp::new(initial_cli_path);
+    let event_loop = EventLoop::<AppWake>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let mut app = HeadroomApp::new(initial_cli_path, proxy);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

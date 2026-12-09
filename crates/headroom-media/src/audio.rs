@@ -1,18 +1,19 @@
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use cpal::SampleFormat;
+use bytemuck::Pod;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
 use ffmpeg_next as ffmpeg;
+use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::ensure_ffmpeg_init;
 
@@ -100,12 +101,11 @@ impl DirectSwResampler {
         }
     }
 
-    fn convert_f32(
+    fn convert<T: Pod>(
         &mut self,
         frame: &ffmpeg::util::frame::Audio,
-        out: &mut Vec<f32>,
+        out: &mut Vec<T>,
     ) -> anyhow::Result<usize> {
-        debug_assert_eq!(self.dst_fmt, ffmpeg::ffi::AVSampleFormat::AV_SAMPLE_FMT_FLT);
         unsafe {
             let raw = frame.as_ptr();
             let in_samples = (*raw).nb_samples;
@@ -123,62 +123,19 @@ impl DirectSwResampler {
             .max(1) as usize
                 + 32;
 
-            out.resize(max_out_frames * self.dst_channels, 0.0);
-            let mut out_ptr = out.as_mut_ptr() as *mut u8;
+            out.resize(max_out_frames * self.dst_channels, T::zeroed());
+            let out_ptr = out.as_mut_ptr() as *mut u8;
             let in_ptrs = (*raw).extended_data as *const *const u8;
 
             let got = ffmpeg::ffi::swr_convert(
                 self.ptr,
-                &mut out_ptr,
+                &out_ptr,
                 max_out_frames as i32,
                 in_ptrs,
                 in_samples,
             );
             if got < 0 {
-                bail!("swr_convert (f32) failed with error {got}");
-            }
-            let total_samples = (got as usize) * self.dst_channels;
-            out.truncate(total_samples);
-            Ok(got as usize)
-        }
-    }
-
-    fn convert_i16(
-        &mut self,
-        frame: &ffmpeg::util::frame::Audio,
-        out: &mut Vec<i16>,
-    ) -> anyhow::Result<usize> {
-        debug_assert_eq!(self.dst_fmt, ffmpeg::ffi::AVSampleFormat::AV_SAMPLE_FMT_S16);
-        unsafe {
-            let raw = frame.as_ptr();
-            let in_samples = (*raw).nb_samples;
-            if in_samples <= 0 {
-                out.clear();
-                return Ok(0);
-            }
-            let delay = ffmpeg::ffi::swr_get_delay(self.ptr, i64::from(self.src_rate));
-            let max_out_frames = ffmpeg::ffi::av_rescale_rnd(
-                delay + i64::from(in_samples),
-                i64::from(self.dst_rate),
-                i64::from(self.src_rate),
-                ffmpeg::ffi::AVRounding::AV_ROUND_UP,
-            )
-            .max(1) as usize
-                + 32;
-
-            out.resize(max_out_frames * self.dst_channels, 0);
-            let mut out_ptr = out.as_mut_ptr() as *mut u8;
-            let in_ptrs = (*raw).extended_data as *const *const u8;
-
-            let got = ffmpeg::ffi::swr_convert(
-                self.ptr,
-                &mut out_ptr,
-                max_out_frames as i32,
-                in_ptrs,
-                in_samples,
-            );
-            if got < 0 {
-                bail!("swr_convert (i16) failed with error {got}");
+                bail!("swr_convert ({:?}) failed with error {got}", self.dst_fmt);
             }
             let total_samples = (got as usize) * self.dst_channels;
             out.truncate(total_samples);
@@ -268,6 +225,12 @@ impl AudioPlaybackEngine {
     /// Current played audio timestamp in seconds.
     pub fn current_clock_sec(&self) -> f64 {
         f64::from_bits(self.clock_sec_bits.load(Ordering::Relaxed))
+    }
+}
+
+impl Default for AudioPlaybackEngine {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -443,7 +406,7 @@ impl AudioStreamReader {
         }
 
         let resamp = self.resampler.as_mut().unwrap();
-        let Ok(out_frames) = resamp.convert_f32(&self.decode_frame, &mut self.resample_scratch)
+        let Ok(out_frames) = resamp.convert::<f32>(&self.decode_frame, &mut self.resample_scratch)
         else {
             self.resample_scratch.clear();
             return Some(&self.resample_scratch);
@@ -480,23 +443,62 @@ impl AudioStreamReader {
     }
 }
 
+fn push_to_ring(producer: &mut Producer<f32>, samples: &[f32]) {
+    let avail = producer.slots().min(samples.len());
+    if avail > 0
+        && let Ok(mut chunk) = producer.write_chunk(avail)
+    {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        first.copy_from_slice(&samples[..n1]);
+        if !second.is_empty() {
+            second.copy_from_slice(&samples[n1..avail]);
+        }
+        chunk.commit_all();
+    }
+}
+
+fn flush_ring(
+    has_device: bool,
+    playing_flag: &AtomicBool,
+    flush_req: &AtomicU64,
+    flush_ack: &AtomicU64,
+) {
+    playing_flag.store(false, Ordering::Release);
+    if !has_device {
+        return;
+    }
+    let target = flush_req.fetch_add(1, Ordering::AcqRel) + 1;
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while flush_ack.load(Ordering::Acquire) != target {
+        if Instant::now() >= deadline {
+            tracing::warn!("Timed out waiting for audio callback to flush ring buffer");
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn audio_engine_thread(
     cmd_rx: Receiver<AudioThreadCmd>,
     clock_sec_bits: Arc<AtomicU64>,
     active_audio: Arc<AtomicBool>,
 ) {
-    let ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(48000 * 4)));
     let playing_flag = Arc::new(AtomicBool::new(false));
+    let flush_req = Arc::new(AtomicU64::new(0));
+    let flush_ack = Arc::new(AtomicU64::new(0));
 
     let cpal_out = build_cpal_stream(
-        Arc::clone(&ring),
         Arc::clone(&playing_flag),
         Arc::clone(&clock_sec_bits),
+        Arc::clone(&flush_req),
+        Arc::clone(&flush_ack),
     );
-    let (sample_rate, channels, has_device, _stream_keepalive) = match cpal_out {
-        Some((sr, ch, stream)) => (sr, ch, true, Some(stream)),
-        None => (48000, 2, false, None),
-    };
+    let (sample_rate, channels, has_device, mut producer, ring_capacity, _stream_keepalive) =
+        match cpal_out {
+            Some((sr, ch, prod, cap, stream)) => (sr, ch, true, Some(prod), cap, Some(stream)),
+            None => (48000, 2, false, None, 0, None),
+        };
 
     let mut reader: Option<AudioStreamReader> = None;
     let mut playing = false;
@@ -533,8 +535,8 @@ fn audio_engine_thread(
                     trim_out_sec: tout,
                 } => {
                     playing = false;
-                    playing_flag.store(false, Ordering::SeqCst);
                     active_audio.store(false, Ordering::Relaxed);
+                    flush_ring(has_device, &playing_flag, &flush_req, &flush_ack);
                     trim_out_sec = tout;
                     min_pts_sec = start_sec.max(0.0);
                     clock_sec_bits.store(min_pts_sec.to_bits(), Ordering::Relaxed);
@@ -548,16 +550,12 @@ fn audio_engine_thread(
                                     0.25,
                                     &mut chunk_buf,
                                 );
-                                if let Ok(mut q) = ring.lock() {
-                                    q.clear();
-                                    q.extend(chunk_buf.iter().copied());
+                                if let Some(prod) = producer.as_mut() {
+                                    push_to_ring(prod, &chunk_buf);
                                 }
                                 reader = Some(r);
                             }
                             _ => {
-                                if let Ok(mut q) = ring.lock() {
-                                    q.clear();
-                                }
                                 reader = None;
                             }
                         }
@@ -568,7 +566,7 @@ fn audio_engine_thread(
                 }
                 AudioThreadCmd::SetPlaying(play) => {
                     playing = play;
-                    playing_flag.store(play && has_device && reader.is_some(), Ordering::SeqCst);
+                    playing_flag.store(play && has_device && reader.is_some(), Ordering::Release);
                     active_audio.store(play && has_device && reader.is_some(), Ordering::Relaxed);
                 }
                 AudioThreadCmd::SetTrimOut(tout) => {
@@ -579,29 +577,26 @@ fn audio_engine_thread(
 
         if let Some(target_t) = latest_seek {
             min_pts_sec = target_t;
-            playing_flag.store(false, Ordering::SeqCst);
+            flush_ring(has_device, &playing_flag, &flush_req, &flush_ack);
             clock_sec_bits.store(target_t.to_bits(), Ordering::Relaxed);
 
             if let Some(r) = reader.as_mut() {
                 r.seek_and_prebuffer(target_t, trim_out_sec, 0.25, &mut chunk_buf);
-                if let Ok(mut q) = ring.lock() {
-                    q.clear();
-                    q.extend(chunk_buf.iter().copied());
+                if let Some(prod) = producer.as_mut() {
+                    push_to_ring(prod, &chunk_buf);
                 }
-            } else if let Ok(mut q) = ring.lock() {
-                q.clear();
             }
 
-            playing_flag.store(playing && has_device && reader.is_some(), Ordering::SeqCst);
+            playing_flag.store(playing && has_device && reader.is_some(), Ordering::Release);
             active_audio.store(playing && has_device && reader.is_some(), Ordering::Relaxed);
         }
 
         if playing
             && has_device
-            && let Some(r) = reader.as_mut()
+            && let (Some(r), Some(prod)) = (reader.as_mut(), producer.as_mut())
             && !r.eof
         {
-            let cur_len = ring.lock().map(|q| q.len()).unwrap_or(0);
+            let cur_len = ring_capacity.saturating_sub(prod.slots());
             if cur_len < low_water_samples {
                 chunk_buf.clear();
                 while chunk_buf.len() + cur_len < max_ring_samples && !r.eof {
@@ -609,10 +604,8 @@ fn audio_engine_thread(
                         break;
                     }
                 }
-                if !chunk_buf.is_empty()
-                    && let Ok(mut q) = ring.lock()
-                {
-                    q.extend(chunk_buf.iter().copied());
+                if !chunk_buf.is_empty() {
+                    push_to_ring(prod, &chunk_buf);
                 }
             }
         }
@@ -620,10 +613,11 @@ fn audio_engine_thread(
 }
 
 fn build_cpal_stream(
-    ring: Arc<Mutex<VecDeque<f32>>>,
     playing: Arc<AtomicBool>,
     clock_sec_bits: Arc<AtomicU64>,
-) -> Option<(u32, u16, cpal::Stream)> {
+    flush_req: Arc<AtomicU64>,
+    flush_ack: Arc<AtomicU64>,
+) -> Option<(u32, u16, Producer<f32>, usize, cpal::Stream)> {
     let host = cpal::default_host();
     let device = host.default_output_device()?;
     let supported = device.default_output_config().ok()?;
@@ -633,116 +627,119 @@ fn build_cpal_stream(
     let channels = supported.channels().max(1);
     let config: cpal::StreamConfig = supported.into();
 
+    let ring_cap = ((sample_rate as usize) * (channels as usize) * 2).max(48000 * 4);
+    let (producer, consumer) = RingBuffer::<f32>::new(ring_cap);
+
     let sr_f64 = f64::from(sample_rate.max(1));
     let ch_usize = usize::from(channels);
 
-    let err_fn = |err| {
-        tracing::warn!("cpal output stream error: {err}");
-    };
-
     let stream = match sample_format {
-        SampleFormat::F32 => device
-            .build_output_stream(
-                config,
-                move |data: &mut [f32], _| {
-                    fill_cpal_buffer(data, &ring, &playing, &clock_sec_bits, sr_f64, ch_usize, |s| s);
-                },
-                err_fn,
-                None,
-            )
-            .ok()?,
-        SampleFormat::I16 => device
-            .build_output_stream(
-                config,
-                move |data: &mut [i16], _| {
-                    fill_cpal_buffer(
-                        data,
-                        &ring,
-                        &playing,
-                        &clock_sec_bits,
-                        sr_f64,
-                        ch_usize,
-                        |s| (s.clamp(-1.0, 1.0) * 32767.0) as i16,
-                    );
-                },
-                err_fn,
-                None,
-            )
-            .ok()?,
-        SampleFormat::U16 => device
-            .build_output_stream(
-                config,
-                move |data: &mut [u16], _| {
-                    fill_cpal_buffer(
-                        data,
-                        &ring,
-                        &playing,
-                        &clock_sec_bits,
-                        sr_f64,
-                        ch_usize,
-                        |s| ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16,
-                    );
-                },
-                err_fn,
-                None,
-            )
-            .ok()?,
-        SampleFormat::I32 => device
-            .build_output_stream(
-                config,
-                move |data: &mut [i32], _| {
-                    fill_cpal_buffer(
-                        data,
-                        &ring,
-                        &playing,
-                        &clock_sec_bits,
-                        sr_f64,
-                        ch_usize,
-                        |s| (f64::from(s.clamp(-1.0, 1.0)) * 2147483647.0) as i32,
-                    );
-                },
-                err_fn,
-                None,
-            )
-            .ok()?,
+        SampleFormat::F32 => build_typed_stream::<f32>(
+            &device, config, consumer, playing, clock_sec_bits, flush_req, flush_ack, sr_f64,
+            ch_usize,
+        )?,
+        SampleFormat::I16 => build_typed_stream::<i16>(
+            &device, config, consumer, playing, clock_sec_bits, flush_req, flush_ack, sr_f64,
+            ch_usize,
+        )?,
+        SampleFormat::U16 => build_typed_stream::<u16>(
+            &device, config, consumer, playing, clock_sec_bits, flush_req, flush_ack, sr_f64,
+            ch_usize,
+        )?,
+        SampleFormat::I32 => build_typed_stream::<i32>(
+            &device, config, consumer, playing, clock_sec_bits, flush_req, flush_ack, sr_f64,
+            ch_usize,
+        )?,
         _ => return None,
     };
 
     stream.play().ok()?;
-    Some((sample_rate, channels, stream))
+    Some((sample_rate, channels, producer, ring_cap, stream))
 }
 
-fn fill_cpal_buffer<T: cpal::Sample + Default, F: Fn(f32) -> T>(
-    data: &mut [T],
-    ring: &Arc<Mutex<VecDeque<f32>>>,
-    playing: &Arc<AtomicBool>,
-    clock_sec_bits: &Arc<AtomicU64>,
+#[allow(clippy::too_many_arguments)]
+fn build_typed_stream<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut consumer: Consumer<f32>,
+    playing: Arc<AtomicBool>,
+    clock_sec_bits: Arc<AtomicU64>,
+    flush_req: Arc<AtomicU64>,
+    flush_ack: Arc<AtomicU64>,
     sr_f64: f64,
     ch_usize: usize,
-    convert: F,
+) -> Option<cpal::Stream> {
+    let err_fn = |err| {
+        tracing::warn!("cpal output stream error: {err}");
+    };
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _| {
+                fill_cpal_buffer(
+                    data,
+                    &mut consumer,
+                    &playing,
+                    &clock_sec_bits,
+                    &flush_req,
+                    &flush_ack,
+                    sr_f64,
+                    ch_usize,
+                );
+            },
+            err_fn,
+            None,
+        )
+        .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_cpal_buffer<T: SizedSample + FromSample<f32>>(
+    data: &mut [T],
+    consumer: &mut Consumer<f32>,
+    playing: &AtomicBool,
+    clock_sec_bits: &AtomicU64,
+    flush_req: &AtomicU64,
+    flush_ack: &AtomicU64,
+    sr_f64: f64,
+    ch_usize: usize,
 ) {
-    let zero = convert(0.0);
-    if !playing.load(Ordering::Relaxed) {
-        data.fill(zero);
+    let req = flush_req.load(Ordering::Acquire);
+    if flush_ack.load(Ordering::Relaxed) != req {
+        let avail = consumer.slots();
+        if avail > 0
+            && let Ok(chunk) = consumer.read_chunk(avail)
+        {
+            chunk.commit_all();
+        }
+        flush_ack.store(req, Ordering::Release);
+    }
+
+    if !playing.load(Ordering::Acquire) {
+        data.fill(T::EQUILIBRIUM);
         return;
     }
 
-    let mut consumed = 0usize;
-    if let Ok(mut q) = ring.lock() {
-        for out in data.iter_mut() {
-            if let Some(s) = q.pop_front() {
-                *out = convert(s);
-                consumed += 1;
-            } else {
-                *out = zero;
-            }
+    let to_read = consumer.slots().min(data.len());
+    if to_read > 0
+        && let Ok(chunk) = consumer.read_chunk(to_read)
+    {
+        let (first, second) = chunk.as_slices();
+        let n1 = first.len();
+        for (dst, &src) in data[..n1].iter_mut().zip(first) {
+            *dst = T::from_sample(src.clamp(-1.0, 1.0));
         }
-    } else {
-        data.fill(zero);
+        for (dst, &src) in data[n1..to_read].iter_mut().zip(second) {
+            *dst = T::from_sample(src.clamp(-1.0, 1.0));
+        }
+        chunk.commit_all();
+    }
+    if to_read < data.len() {
+        data[to_read..].fill(T::EQUILIBRIUM);
     }
 
-    if consumed > 0 && ch_usize > 0 {
-        let dt = (consumed as f64 / ch_usize as f64) / sr_f64;
+    if to_read > 0 && ch_usize > 0 {
+        let dt = (to_read as f64 / ch_usize as f64) / sr_f64;
         let _ = clock_sec_bits.try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
             Some((f64::from_bits(bits) + dt).to_bits())
         });
@@ -831,7 +828,7 @@ pub fn extract_trimmed_wav(
         let total_frames = resampler
             .as_mut()
             .unwrap()
-            .convert_i16(dec_frame, i16_scratch)?;
+            .convert::<i16>(dec_frame, i16_scratch)?;
         if total_frames == 0 {
             return Ok(true);
         }

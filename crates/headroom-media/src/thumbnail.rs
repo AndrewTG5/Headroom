@@ -8,11 +8,11 @@ use std::thread::{self, JoinHandle};
 use anyhow::{Context, bail};
 use ffmpeg_next as ffmpeg;
 use headroom_core::{
-    ResolvedColorProfile, bt709_to_xyz, bt2020_to_xyz, cinema_gamut_to_xyz, clog3_to_linear,
-    mat3_inv, mat3_mul, mat3_mul_vec, pq_to_nits, tonemap_bt2020_nits_to_srgb8,
+    MAT3_IDENTITY, ResolvedColorProfile, bt709_to_bt2020_matrix, cinema_gamut_to_bt2020_matrix,
+    clog3_to_linear, mat3_mul_vec, pq_to_nits, tonemap_bt2020_nits_to_srgb8,
 };
 
-use crate::ensure_ffmpeg_init;
+use crate::{Waker, ensure_ffmpeg_init};
 
 #[derive(Debug, Clone)]
 pub struct ThumbnailRequest {
@@ -48,6 +48,10 @@ pub struct ThumbnailGenerator {
 
 impl ThumbnailGenerator {
     pub fn new(num_workers: usize) -> Self {
+        Self::with_waker(num_workers, None)
+    }
+
+    pub fn with_waker(num_workers: usize, waker: Option<Waker>) -> Self {
         let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let generation = Arc::new(AtomicU64::new(1));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -60,10 +64,11 @@ impl ThumbnailGenerator {
             let gen_ref = Arc::clone(&generation);
             let stop = Arc::clone(&shutdown);
             let out_tx: Sender<ThumbnailImage> = tx.clone();
+            let wake_ref = waker.clone();
 
             let h = thread::Builder::new()
                 .name(format!("headroom-thumb-{idx}"))
-                .spawn(move || thumb_worker_loop(q, gen_ref, stop, out_tx))
+                .spawn(move || thumb_worker_loop(q, gen_ref, stop, out_tx, wake_ref))
                 .expect("spawn thumbnail worker");
             workers.push(h);
         }
@@ -118,6 +123,7 @@ fn thumb_worker_loop(
     generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     out_tx: Sender<ThumbnailImage>,
+    waker: Option<Waker>,
 ) {
     let (lock, cvar) = &*queue;
     loop {
@@ -146,8 +152,10 @@ fn thumb_worker_loop(
 
         if let Ok(img) = decode_single_thumbnail(&job.req)
             && job.generation == generation.load(Ordering::SeqCst)
+            && out_tx.send(img).is_ok()
+            && let Some(wake) = &waker
         {
-            let _ = out_tx.send(img);
+            wake();
         }
     }
 }
@@ -292,13 +300,9 @@ fn tonemap_yuv444p10_to_rgba8(
     let v_data = frame.data(2);
 
     let cam_to_bt2020 = match profile {
-        ResolvedColorProfile::HdrPqBt2020 | ResolvedColorProfile::CLog3Bt2020 => {
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        }
-        ResolvedColorProfile::CLog3CinemaGamut => {
-            mat3_mul(mat3_inv(bt2020_to_xyz()), cinema_gamut_to_xyz())
-        }
-        ResolvedColorProfile::CLog3Bt709 => mat3_mul(mat3_inv(bt2020_to_xyz()), bt709_to_xyz()),
+        ResolvedColorProfile::HdrPqBt2020 | ResolvedColorProfile::CLog3Bt2020 => MAT3_IDENTITY,
+        ResolvedColorProfile::CLog3CinemaGamut => cinema_gamut_to_bt2020_matrix(),
+        ResolvedColorProfile::CLog3Bt709 => bt709_to_bt2020_matrix(),
     };
 
     for row in 0..h {
@@ -401,7 +405,12 @@ mod tests {
         assert_eq!(thumb.height, 90);
         assert_eq!(thumb.rgba8.len(), 160 * 90 * 4);
         assert!(
-            thumb.rgba8.chunks_exact(4).any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20),
+            thumb
+                .rgba8
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20),
             "Thumbnail must contain visible non-black imagery"
         );
 

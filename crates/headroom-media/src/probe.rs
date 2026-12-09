@@ -1,10 +1,12 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, bail};
 use ffmpeg_next as ffmpeg;
 use headroom_core::ResolvedColorProfile;
+use memchr::memmem::Finder;
 
 use crate::ensure_ffmpeg_init;
 
@@ -18,8 +20,6 @@ pub struct MediaClipInfo {
     pub fps_num: u32,
     pub fps_den: u32,
     pub duration_sec: f64,
-    pub approx_frames: u64,
-    pub pixel_format_name: String,
     pub full_range: bool,
     pub has_audio: bool,
     pub detected_profile: ResolvedColorProfile,
@@ -81,15 +81,7 @@ pub fn probe_media_clip(path: &Path) -> anyhow::Result<MediaClipInfo> {
         }
     };
 
-    let fps = f64::from(fps_num) / f64::from(fps_den.max(1));
-    let approx_frames = if video_stream.frames() > 0 {
-        video_stream.frames() as u64
-    } else {
-        (duration_sec * fps).round().max(1.0) as u64
-    };
-
     let pix_fmt = video_dec.format();
-    let pixel_format_name = format!("{pix_fmt:?}");
     let full_range = matches!(
         video_dec.color_range(),
         ffmpeg::util::color::Range::JPEG
@@ -126,8 +118,6 @@ pub fn probe_media_clip(path: &Path) -> anyhow::Result<MediaClipInfo> {
         fps_num,
         fps_den,
         duration_sec,
-        approx_frames,
-        pixel_format_name,
         full_range,
         has_audio,
         detected_profile,
@@ -166,7 +156,7 @@ fn detect_canon_color_profile(
     }
 
     // 3. Heuristic for Canon R6 II 10-bit 4:2:2 clips when VUI transfer is Unspecified:
-    // Canon R6 II HDR PQ always tags SMPTE2084; untagged 10-bit 4:2:2 is almost always C-Log 3!
+    // Canon R6 II HDR PQ always tags SMPTE2084; untagged 10-bit 4:2:2 is almost always C-Log 3.
     let is_10bit_422 = matches!(
         pix_fmt,
         ffmpeg::format::Pixel::YUV422P10LE | ffmpeg::format::Pixel::P210LE
@@ -198,30 +188,68 @@ struct CanonMarkerHints {
     saw_bt709: bool,
 }
 
+struct CanonFinders {
+    clog3: [Finder<'static>; 3],
+    cinema_gamut: [Finder<'static>; 2],
+    pq: [Finder<'static>; 2],
+    bt2020: [Finder<'static>; 2],
+    bt709: [Finder<'static>; 2],
+}
+
+static CANON_FINDERS: LazyLock<CanonFinders> = LazyLock::new(|| CanonFinders {
+    clog3: [
+        Finder::new(b"canonlog3"),
+        Finder::new(b"c-log3"),
+        Finder::new(b"clog3"),
+    ],
+    cinema_gamut: [Finder::new(b"cinemagamut"), Finder::new(b"cinema gamut")],
+    pq: [Finder::new(b"smpte2084"), Finder::new(b"hdr pq")],
+    bt2020: [Finder::new(b"bt.2020"), Finder::new(b"bt2020")],
+    bt709: [Finder::new(b"bt.709"), Finder::new(b"bt709")],
+});
+
+fn any_found(finders: &[Finder<'static>], haystack_lower: &[u8]) -> bool {
+    finders.iter().any(|f| f.find(haystack_lower).is_some())
+}
+
+fn scan_lowered_bytes(buf: &[u8], hints: &mut CanonMarkerHints) {
+    let f = &*CANON_FINDERS;
+    if !hints.saw_pq && any_found(&f.pq, buf) {
+        hints.saw_pq = true;
+        return;
+    }
+    if !hints.saw_clog3 && any_found(&f.clog3, buf) {
+        hints.saw_clog3 = true;
+    }
+    if !hints.saw_cinema_gamut && any_found(&f.cinema_gamut, buf) {
+        hints.saw_cinema_gamut = true;
+    }
+    if !hints.saw_bt2020 && any_found(&f.bt2020, buf) {
+        hints.saw_bt2020 = true;
+    }
+    if !hints.saw_bt709 && any_found(&f.bt709, buf) {
+        hints.saw_bt709 = true;
+    }
+}
+
 fn scan_canon_mp4_markers(path: &Path, metadata: &[(String, String)]) -> CanonMarkerHints {
     let mut hints = CanonMarkerHints::default();
 
-    let mut check_bytes = |buf: &[u8]| {
-        if contains_ascii_ci(buf, b"canonlog3") || contains_ascii_ci(buf, b"c-log3") || contains_ascii_ci(buf, b"clog3") {
-            hints.saw_clog3 = true;
-        }
-        if contains_ascii_ci(buf, b"cinemagamut") || contains_ascii_ci(buf, b"cinema gamut") {
-            hints.saw_cinema_gamut = true;
-        }
-        if contains_ascii_ci(buf, b"smpte2084") || contains_ascii_ci(buf, b"hdr pq") {
-            hints.saw_pq = true;
-        }
-        if contains_ascii_ci(buf, b"bt.2020") || contains_ascii_ci(buf, b"bt2020") {
-            hints.saw_bt2020 = true;
-        }
-        if contains_ascii_ci(buf, b"bt.709") || contains_ascii_ci(buf, b"bt709") {
-            hints.saw_bt709 = true;
-        }
-    };
-
+    let mut meta_lower = Vec::new();
     for (k, v) in metadata {
-        check_bytes(k.as_bytes());
-        check_bytes(v.as_bytes());
+        meta_lower.clear();
+        meta_lower.extend_from_slice(k.as_bytes());
+        meta_lower.make_ascii_lowercase();
+        scan_lowered_bytes(&meta_lower, &mut hints);
+
+        meta_lower.clear();
+        meta_lower.extend_from_slice(v.as_bytes());
+        meta_lower.make_ascii_lowercase();
+        scan_lowered_bytes(&meta_lower, &mut hints);
+
+        if hints.saw_pq {
+            return hints;
+        }
     }
 
     // Scan first 1 MiB and last 1 MiB of MP4 where `moov`/`udta`/`uuid` Canon CNTH box resides
@@ -230,24 +258,20 @@ fn scan_canon_mp4_markers(path: &Path, metadata: &[(String, String)]) -> CanonMa
         let chunk = 1024 * 1024;
         let mut buf = vec![0_u8; chunk.min(len as usize)];
         if !buf.is_empty() && f.read_exact(&mut buf).is_ok() {
-            check_bytes(&buf);
+            buf.make_ascii_lowercase();
+            scan_lowered_bytes(&buf, &mut hints);
+            if hints.saw_pq {
+                return hints;
+            }
         }
         if len > chunk as u64 {
             let tail_pos = len - chunk as u64;
             if f.seek(SeekFrom::Start(tail_pos)).is_ok() && f.read_exact(&mut buf).is_ok() {
-                check_bytes(&buf);
+                buf.make_ascii_lowercase();
+                scan_lowered_bytes(&buf, &mut hints);
             }
         }
     }
 
     hints
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
-    }
-    haystack
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }

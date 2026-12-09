@@ -10,7 +10,10 @@ pub use export::*;
 pub use probe::*;
 pub use thumbnail::*;
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
+
+/// Optional callback invoked by background media threads when new events are ready for the UI.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 static FFMPEG_INIT: Once = Once::new();
 

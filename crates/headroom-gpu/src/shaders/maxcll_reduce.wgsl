@@ -11,6 +11,7 @@ struct ReduceParams {
 @group(0) @binding(1) var graded_tex: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> partial_out: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> final_out: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> accum_out: array<vec2<f32>>;
 
 var<workgroup> wg_max: array<f32, 256>;
 var<workgroup> wg_sum: array<f32, 256>;
@@ -106,6 +107,10 @@ fn reduce_final(@builtin(local_invocation_index) lid: u32) {
 
     if lid == 0u {
         let total_pixels = max(f32(params.width) * f32(params.height), 1.0);
-        final_out[0] = vec2<f32>(wg_max[0], wg_sum[0] / total_pixels);
+        let frame_peak = wg_max[0];
+        let frame_avg = wg_sum[0] / total_pixels;
+        final_out[0] = vec2<f32>(frame_peak, frame_avg);
+        let prev = accum_out[0];
+        accum_out[0] = vec2<f32>(max(prev.x, frame_peak), max(prev.y, frame_avg));
     }
 }

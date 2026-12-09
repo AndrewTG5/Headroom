@@ -1,13 +1,14 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use headroom_core::{
     ClipEditState, CubeLut, DEFAULT_EXPORT_DIR, GradeParams, Hdr10Measurement,
-    MasteringDisplayPreset, PeakRolloff, PixelLoupeInfo,
+    MasteringDisplayPreset, PixelLoupeInfo,
 };
 use headroom_gpu::{GpuGradingEngine, ScopeSnapshot};
 use headroom_media::{
     BatchExportManager, ExportProgressEvent, ExportTask, InteractivePlayer, MediaClipInfo,
-    PlayerCommand, ThumbnailGenerator, ThumbnailRequest, probe_media_clip,
+    PlayerCommand, ThumbnailGenerator, ThumbnailRequest, Waker, probe_media_clip,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +90,7 @@ pub struct ActiveExportBanner {
     pub queue_index: usize,
     pub queue_total: usize,
     pub clip_name: String,
-    pub phase: String,
+    pub phase: Cow<'static, str>,
     pub fraction: f32,
     pub fps: f32,
 }
@@ -138,15 +139,15 @@ pub struct HeadroomState {
 }
 
 impl HeadroomState {
-    pub fn new() -> Self {
+    pub fn new(waker: Option<Waker>) -> Self {
         Self {
             settings: AppSettings::load(),
             clips: Vec::new(),
             active_idx: None,
             clipboard_grade: None,
-            player: InteractivePlayer::new(),
-            exporter: BatchExportManager::new(),
-            thumbnails: ThumbnailGenerator::new(2),
+            player: InteractivePlayer::with_waker(waker.clone()),
+            exporter: BatchExportManager::with_waker(waker.clone()),
+            thumbnails: ThumbnailGenerator::with_waker(2, waker),
             export_banner: ActiveExportBanner::default(),
             playing: false,
             current_pts_sec: 0.0,
@@ -377,6 +378,46 @@ impl HeadroomState {
         }
     }
 
+    pub fn step_frame(&mut self, delta: i32) {
+        self.playing = false;
+        self.player.send(PlayerCommand::StepFrame(delta));
+    }
+
+    pub fn set_trim_in(&mut self) {
+        if let Some(idx) = self.active_idx {
+            let t = self.current_pts_sec;
+            self.clips[idx].edit.trim_in_sec = Some(t);
+            let tout = self.clips[idx].edit.trim_out_sec;
+            self.player.send(PlayerCommand::SetTrim {
+                trim_in_sec: Some(t),
+                trim_out_sec: tout,
+            });
+        }
+    }
+
+    pub fn set_trim_out(&mut self) {
+        if let Some(idx) = self.active_idx {
+            let t = self.current_pts_sec;
+            self.clips[idx].edit.trim_out_sec = Some(t);
+            let tin = self.clips[idx].edit.trim_in_sec;
+            self.player.send(PlayerCommand::SetTrim {
+                trim_in_sec: tin,
+                trim_out_sec: Some(t),
+            });
+        }
+    }
+
+    pub fn clear_trim(&mut self) {
+        if let Some(idx) = self.active_idx {
+            self.clips[idx].edit.trim_in_sec = None;
+            self.clips[idx].edit.trim_out_sec = None;
+            self.player.send(PlayerCommand::SetTrim {
+                trim_in_sec: None,
+                trim_out_sec: None,
+            });
+        }
+    }
+
     pub fn enqueue_measure_active(&mut self) {
         let Some(idx) = self.active_idx else {
             return;
@@ -431,17 +472,9 @@ impl HeadroomState {
     pub fn current_valid_measurement(&self, idx: usize) -> Option<Hdr10Measurement> {
         let entry = self.clips.get(idx)?;
         let cached = entry.edit.cached_hdr10?;
-        let has_trim = entry.edit.has_trim(entry.info.duration_sec);
-        let tin_ms =
-            has_trim.then(|| (entry.edit.trim_in_sec.unwrap_or(0.0) * 1000.0).round() as u64);
-        let tout_ms = has_trim.then(|| {
-            (entry.edit.trim_out_sec.unwrap_or(entry.info.duration_sec) * 1000.0).round() as u64
-        });
-        let expected_hash =
-            entry
-                .edit
-                .grade
-                .compute_state_hash(entry.info.detected_profile, tin_ms, tout_ms);
+        let expected_hash = entry
+            .edit
+            .measurement_hash(entry.info.duration_sec, entry.info.detected_profile);
         (cached.state_hash == expected_hash).then_some(cached)
     }
 
@@ -562,26 +595,11 @@ impl HeadroomState {
     }
 
     pub fn effective_preview_grade(&self, idx: usize) -> GradeParams {
-        let mut g = self.clips[idx].edit.grade.clone();
-        if self.bypass_pre_lut {
-            g.wb_temp = 0.0;
-            g.wb_tint = 0.0;
-            g.exposure_ev = 0.0;
-        }
-        if self.bypass_lut {
-            g.lut_path = None;
-            g.lut_strength = 0.0;
-        }
-        if self.bypass_post_lut {
-            g.contrast = 0.0;
-            g.highlights = 0.0;
-            g.shadows = 0.0;
-            g.blacks = 0.0;
-            g.vibrance = 0.0;
-            g.saturation = 0.0;
-            g.peak_rolloff = PeakRolloff::Off;
-        }
-        g
+        self.clips[idx].edit.grade.bypassed(
+            self.bypass_pre_lut,
+            self.bypass_lut,
+            self.bypass_post_lut,
+        )
     }
 
     /// Re-evaluates `grade.wgsl`, PQ scopes, and the 1-pixel Cursor Loupe probe whenever a frame,
@@ -619,11 +637,11 @@ impl HeadroomState {
 
         if self.show_loupe && self.has_uploaded_frame {
             if let Some((px, py)) = self.hovered_pixel {
-                if frame_or_grade_updated || self.probed_pixel_coords != Some((px, py)) {
-                    if let Ok(nits) = gpu.probe_graded_pixel_nits(px, py) {
-                        self.loupe_info = Some(PixelLoupeInfo::from_bt2020_nits(px, py, nits));
-                        self.probed_pixel_coords = Some((px, py));
-                    }
+                if (frame_or_grade_updated || self.probed_pixel_coords != Some((px, py)))
+                    && let Ok(nits) = gpu.probe_graded_pixel_nits(px, py)
+                {
+                    self.loupe_info = Some(PixelLoupeInfo::from_bt2020_nits(px, py, nits));
+                    self.probed_pixel_coords = Some((px, py));
                 }
             } else {
                 self.loupe_info = None;

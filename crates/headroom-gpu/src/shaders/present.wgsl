@@ -63,7 +63,7 @@ fn vs_video(@builtin(vertex_index) vid: u32) -> VsOut {
 // Banded HDR False Color palette returned in linear sRGB [0..1] (subsequently scaled by sdr_white_scale)
 fn eval_hdr_false_color(nits: vec3<f32>) -> vec3<f32> {
     let clean = max(nits, vec3<f32>(0.0));
-    let luma = 0.2627 * clean.x + 0.6780 * clean.y + 0.0593 * clean.z;
+    let luma = dot(BT2100_LUMA, clean);
     let peak = max(clean.x, max(clean.y, clean.z));
     let ceiling = max(u.clip_ceiling_nits, 100.0);
 

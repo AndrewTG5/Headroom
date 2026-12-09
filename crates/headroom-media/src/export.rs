@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::{File, FileTimes};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -12,8 +14,9 @@ use anyhow::{Context, bail};
 use headroom_core::{
     ClipEditState, CubeLut, GradeParams, Hdr10Measurement, MasteringDisplayPreset, NvencExportJob,
 };
-use headroom_gpu::{GpuGradingEngine, create_headless_engine};
+use headroom_gpu::{DecodedYuvFrame, GpuGradingEngine, P010ReadbackTicket, create_headless_engine};
 
+use crate::Waker;
 use crate::audio::extract_trimmed_wav;
 use crate::decoder::HardwareVideoDecoder;
 use crate::probe::MediaClipInfo;
@@ -36,13 +39,13 @@ pub enum ExportProgressEvent {
         clip_path: PathBuf,
         queue_index: usize,
         queue_total: usize,
-        phase: String,
+        phase: Cow<'static, str>,
     },
     Progress {
         clip_path: PathBuf,
         queue_index: usize,
         queue_total: usize,
-        phase: String,
+        phase: Cow<'static, str>,
         fraction: f32,
         fps: f32,
     },
@@ -67,6 +70,135 @@ enum WorkerMsg {
     Shutdown,
 }
 
+struct EventEmitter {
+    tx: Sender<ExportProgressEvent>,
+    waker: Option<Waker>,
+}
+
+impl EventEmitter {
+    fn send(&self, evt: ExportProgressEvent) {
+        if self.tx.send(evt).is_ok()
+            && let Some(w) = &self.waker
+        {
+            w();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrimRange {
+    has_trim: bool,
+    start_sec: f64,
+    end_sec: f64,
+}
+
+impl TrimRange {
+    fn resolve(duration_sec: f64, edit: &ClipEditState) -> Self {
+        let has_trim = edit.has_trim(duration_sec);
+        let trim_in = edit.trim_in_sec.unwrap_or(0.0).max(0.0);
+        let trim_out = edit
+            .trim_out_sec
+            .unwrap_or(duration_sec)
+            .min(duration_sec.max(0.001));
+        let start_sec = if has_trim { trim_in } else { 0.0 };
+        let end_sec = if has_trim && trim_out > start_sec {
+            trim_out
+        } else {
+            duration_sec.max(0.1)
+        };
+        Self {
+            has_trim,
+            start_sec,
+            end_sec,
+        }
+    }
+
+    fn span_sec(self) -> f64 {
+        (self.end_sec - self.start_sec).max(0.01)
+    }
+}
+
+enum DecodePlan {
+    Sequential { range: TrimRange, fps: f64 },
+    Sampled { range: TrimRange, step_sec: f64 },
+}
+
+fn spawn_decode_ahead(
+    path: PathBuf,
+    plan: DecodePlan,
+    cancel_flag: Arc<AtomicBool>,
+) -> (Receiver<anyhow::Result<DecodedYuvFrame>>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel(3);
+    let handle = thread::Builder::new()
+        .name("headroom-export-decode".into())
+        .spawn(move || {
+            let mut dec = match HardwareVideoDecoder::open(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+
+            match plan {
+                DecodePlan::Sampled { range, step_sec } => {
+                    let mut cur_t = range.start_sec;
+                    while cur_t <= range.end_sec {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        dec.seek_keyframe_before(cur_t);
+                        match dec.decode_next_video_frame() {
+                            Ok(Some(frame)) => {
+                                if tx.send(Ok(frame)).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                return;
+                            }
+                        }
+                        cur_t += step_sec;
+                    }
+                }
+                DecodePlan::Sequential { range, fps } => {
+                    if range.start_sec > 0.005 {
+                        dec.seek_keyframe_before(range.start_sec);
+                    }
+                    let start_tol = 0.5 / fps.max(1.0);
+                    loop {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match dec.decode_next_video_frame() {
+                            Ok(Some(frame)) => {
+                                if range.has_trim && frame.pts_sec + start_tol < range.start_sec {
+                                    continue;
+                                }
+                                if range.has_trim && frame.pts_sec > range.end_sec {
+                                    return;
+                                }
+                                if tx.send(Ok(frame)).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => return,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn export decode-ahead thread");
+
+    (rx, handle)
+}
+
 /// Sequential background worker executing `MaxCLL`/`MaxFALL` GPU scans and `NVEncC64.exe` encodes.
 pub struct BatchExportManager {
     tx: Sender<WorkerMsg>,
@@ -77,14 +209,19 @@ pub struct BatchExportManager {
 
 impl BatchExportManager {
     pub fn new() -> Self {
+        Self::with_waker(None)
+    }
+
+    pub fn with_waker(waker: Option<Waker>) -> Self {
         let (tx, cmd_rx) = mpsc::channel();
         let (evt_tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel_flag);
+        let emitter = EventEmitter { tx: evt_tx, waker };
 
         let worker = thread::Builder::new()
             .name("headroom-export-queue".into())
-            .spawn(move || export_worker_loop(cmd_rx, evt_tx, cancel_worker))
+            .spawn(move || export_worker_loop(cmd_rx, emitter, cancel_worker))
             .expect("spawn export queue worker");
 
         Self {
@@ -116,6 +253,12 @@ impl BatchExportManager {
     }
 }
 
+impl Default for BatchExportManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for BatchExportManager {
     fn drop(&mut self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
@@ -128,7 +271,7 @@ impl Drop for BatchExportManager {
 
 fn export_worker_loop(
     cmd_rx: Receiver<WorkerMsg>,
-    evt_tx: Sender<ExportProgressEvent>,
+    emitter: EventEmitter,
     cancel_flag: Arc<AtomicBool>,
 ) {
     let mut gpu_engine: Option<GpuGradingEngine> = None;
@@ -142,12 +285,12 @@ fn export_worker_loop(
                         Ok(eng) => gpu_engine = Some(eng),
                         Err(e) => {
                             if let Some(first) = tasks.first() {
-                                let _ = evt_tx.send(ExportProgressEvent::ClipFailed {
+                                emitter.send(ExportProgressEvent::ClipFailed {
                                     clip_path: first.clip.path.clone(),
                                     error: format!("Failed to initialize export GPU device: {e:#}"),
                                 });
                             }
-                            let _ = evt_tx.send(ExportProgressEvent::BatchIdle);
+                            emitter.send(ExportProgressEvent::BatchIdle);
                             continue;
                         }
                     }
@@ -159,15 +302,16 @@ fn export_worker_loop(
                     if cancel_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Err(err) = execute_single_task(eng, &task, idx, total, &evt_tx, &cancel_flag)
+                    if let Err(err) =
+                        execute_single_task(eng, &task, idx, total, &emitter, &cancel_flag)
                     {
-                        let _ = evt_tx.send(ExportProgressEvent::ClipFailed {
+                        emitter.send(ExportProgressEvent::ClipFailed {
                             clip_path: task.clip.path.clone(),
                             error: format!("{err:#}"),
                         });
                     }
                 }
-                let _ = evt_tx.send(ExportProgressEvent::BatchIdle);
+                emitter.send(ExportProgressEvent::BatchIdle);
             }
         }
     }
@@ -178,7 +322,7 @@ fn execute_single_task(
     task: &ExportTask,
     queue_index: usize,
     queue_total: usize,
-    evt_tx: &Sender<ExportProgressEvent>,
+    emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     // Load LUT if configured on clip
@@ -189,20 +333,10 @@ fn execute_single_task(
         gpu.set_lut(None);
     }
 
-    let trim_in = task.edit.trim_in_sec.unwrap_or(0.0).max(0.0);
-    let trim_out = task
-        .edit
-        .trim_out_sec
-        .unwrap_or(task.clip.duration_sec)
-        .min(task.clip.duration_sec.max(0.001));
-    let has_trim = task.edit.has_trim(task.clip.duration_sec);
-
-    let trim_in_ms = has_trim.then(|| (trim_in * 1000.0).round() as u64);
-    let trim_out_ms = has_trim.then(|| (trim_out * 1000.0).round() as u64);
+    let range = TrimRange::resolve(task.clip.duration_sec, &task.edit);
     let state_hash = task
         .edit
-        .grade
-        .compute_state_hash(task.clip.detected_profile, trim_in_ms, trim_out_ms);
+        .measurement_hash(task.clip.duration_sec, task.clip.detected_profile);
 
     // Pass 1: Reuse valid cached MaxCLL/MaxFALL if grade + trim match, otherwise measure on GPU
     let measurement = match task.edit.cached_hdr10 {
@@ -218,17 +352,15 @@ fn execute_single_task(
                 gpu,
                 &task.clip,
                 &task.edit.grade,
-                trim_in,
-                trim_out,
-                has_trim,
+                range,
                 task.fast_sampled_maxcll,
                 state_hash,
                 queue_index,
                 queue_total,
-                evt_tx,
+                emitter,
                 cancel_flag,
             )?;
-            let _ = evt_tx.send(ExportProgressEvent::Measured {
+            emitter.send(ExportProgressEvent::Measured {
                 clip_path: task.clip.path.clone(),
                 measurement: m,
             });
@@ -250,7 +382,7 @@ fn execute_single_task(
     let out_path = NvencExportJob::output_path_for(&task.export_dir, &task.clip.path);
     let nvencc_bin = resolve_nvencc_path();
 
-    let use_avhw_fast_path = !has_trim
+    let use_avhw_fast_path = !range.has_trim
         && task
             .edit
             .grade
@@ -260,19 +392,19 @@ fn execute_single_task(
     let mut temp_wav_cleanup: Option<PathBuf> = None;
     let audio_source_path = if use_avhw_fast_path || !task.clip.has_audio {
         None
-    } else if has_trim {
+    } else if range.has_trim {
         let temp_wav = std::env::temp_dir().join(format!(
             "headroom_trim_{}_{}.wav",
             std::process::id(),
             queue_index
         ));
-        let _ = evt_tx.send(ExportProgressEvent::Started {
+        emitter.send(ExportProgressEvent::Started {
             clip_path: task.clip.path.clone(),
             queue_index,
             queue_total,
-            phase: "Extracting trimmed PCM audio...".into(),
+            phase: Cow::Borrowed("Extracting trimmed PCM audio..."),
         });
-        if extract_trimmed_wav(&task.clip.path, trim_in, trim_out, &temp_wav)? {
+        if extract_trimmed_wav(&task.clip.path, range.start_sec, range.end_sec, &temp_wav)? {
             temp_wav_cleanup = Some(temp_wav.clone());
             Some(temp_wav)
         } else {
@@ -304,7 +436,7 @@ fn execute_single_task(
             &job,
             queue_index,
             queue_total,
-            evt_tx,
+            emitter,
             cancel_flag,
         )
     } else {
@@ -314,12 +446,10 @@ fn execute_single_task(
             &job,
             &task.clip,
             &task.edit.grade,
-            trim_in,
-            trim_out,
-            has_trim,
+            range,
             queue_index,
             queue_total,
-            evt_tx,
+            emitter,
             cancel_flag,
         )
     };
@@ -345,7 +475,7 @@ fn execute_single_task(
     sync_file_timestamps(&task.clip.path, &out_path)
         .context("Failed to sync CreationTime and LastWriteTime onto exported MP4")?;
 
-    let _ = evt_tx.send(ExportProgressEvent::ClipFinished {
+    emitter.send(ExportProgressEvent::ClipFinished {
         clip_path: task.clip.path.clone(),
         output_path: out_path,
         measurement,
@@ -359,120 +489,110 @@ fn measure_clip_hdr10_on_gpu(
     gpu: &mut GpuGradingEngine,
     clip: &MediaClipInfo,
     grade: &GradeParams,
-    trim_in: f64,
-    trim_out: f64,
-    has_trim: bool,
+    range: TrimRange,
     fast_sampled: bool,
     state_hash: u64,
     queue_index: usize,
     queue_total: usize,
-    evt_tx: &Sender<ExportProgressEvent>,
+    emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<Hdr10Measurement> {
-    let phase = if fast_sampled {
-        "Measuring MaxCLL / MaxFALL (Sampled)...".to_owned()
+    let span_sec = range.span_sec();
+    let use_sampled = fast_sampled && span_sec > 3.0;
+    let phase: Cow<'static, str> = if use_sampled {
+        Cow::Borrowed("Measuring MaxCLL / MaxFALL (Sampled)...")
     } else {
-        "Measuring MaxCLL / MaxFALL...".to_owned()
+        Cow::Borrowed("Measuring MaxCLL / MaxFALL...")
     };
-    let _ = evt_tx.send(ExportProgressEvent::Started {
+    emitter.send(ExportProgressEvent::Started {
         clip_path: clip.path.clone(),
         queue_index,
         queue_total,
         phase: phase.clone(),
     });
 
-    let mut dec = HardwareVideoDecoder::open(&clip.path)?;
-    let start_sec = if has_trim { trim_in } else { 0.0 };
-    let end_sec = if has_trim && trim_out > start_sec {
-        trim_out
-    } else {
-        clip.duration_sec.max(0.1)
-    };
-    let span_sec = (end_sec - start_sec).max(0.01);
-
-    let mut max_cll = 0.0_f32;
-    let mut max_fall = 0.0_f32;
-    let t0 = Instant::now();
-
-    if fast_sampled && span_sec > 3.0 {
-        // Sample ~4 keyframes/frames per second across the clip
+    let (plan, est_total, progress_stride) = if use_sampled {
         let step_sec = 0.25_f64;
         let total_samples = ((span_sec / step_sec).ceil() as u64).max(1);
-        let mut s_idx = 0_u64;
-        let mut cur_t = start_sec;
-        while cur_t <= end_sec {
-            if cancel_flag.load(Ordering::SeqCst) {
-                bail!("Cancelled during MaxCLL measurement");
-            }
-            dec.seek_keyframe_before(cur_t);
-            if let Some(frame) = dec.decode_next_video_frame()? {
-                gpu.upload_frame(&frame);
-                let mut enc = gpu
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-                gpu.encode_grade_pass(&mut enc, grade, clip.detected_profile, frame.full_range)?;
-                gpu.encode_light_level_reduction_only(&mut enc)?;
-                gpu.queue.submit([enc.finish()]);
-                let (peak, avg) = gpu.read_frame_light_levels()?;
-                max_cll = max_cll.max(peak);
-                max_fall = max_fall.max(avg);
-            }
-            s_idx += 1;
-            let elapsed = t0.elapsed().as_secs_f32().max(0.001);
-            let _ = evt_tx.send(ExportProgressEvent::Progress {
-                clip_path: clip.path.clone(),
-                queue_index,
-                queue_total,
-                phase: phase.clone(),
-                fraction: (s_idx as f32 / total_samples as f32).clamp(0.0, 1.0),
-                fps: s_idx as f32 / elapsed,
-            });
-            cur_t += step_sec;
-        }
+        (
+            DecodePlan::Sampled { range, step_sec },
+            total_samples,
+            1_u64,
+        )
     } else {
-        if start_sec > 0.005 {
-            dec.seek_keyframe_before(start_sec);
-        }
         let est_frames = ((span_sec * clip.fps()).round() as u64).max(1);
-        let mut count = 0_u64;
+        (
+            DecodePlan::Sequential {
+                range,
+                fps: clip.fps(),
+            },
+            est_frames,
+            12_u64,
+        )
+    };
 
-        while let Some(frame) = dec.decode_next_video_frame()? {
+    let (frame_rx, dec_handle) =
+        spawn_decode_ahead(clip.path.clone(), plan, Arc::clone(cancel_flag));
+
+    // Reset GPU-side running (MaxCLL, MaxFALL) accumulator once before scanning all frames
+    let mut reset_enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    gpu.reset_light_level_accumulator(&mut reset_enc);
+    gpu.queue.submit([reset_enc.finish()]);
+
+    let t0 = Instant::now();
+    let mut count = 0_u64;
+    let mut in_flight: VecDeque<wgpu::SubmissionIndex> = VecDeque::with_capacity(8);
+
+    let scan_res = (|| -> anyhow::Result<()> {
+        for frame_res in &frame_rx {
             if cancel_flag.load(Ordering::SeqCst) {
                 bail!("Cancelled during MaxCLL measurement");
             }
-            if has_trim && frame.pts_sec + (0.5 / clip.fps().max(1.0)) < start_sec {
-                continue;
-            }
-            if has_trim && frame.pts_sec > end_sec {
-                break;
-            }
+            let frame = frame_res?;
 
             gpu.upload_frame(&frame);
             let mut enc = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             gpu.encode_grade_pass(&mut enc, grade, clip.detected_profile, frame.full_range)?;
-            gpu.encode_light_level_reduction_only(&mut enc)?;
-            gpu.queue.submit([enc.finish()]);
-            let (peak, avg) = gpu.read_frame_light_levels()?;
-            max_cll = max_cll.max(peak);
-            max_fall = max_fall.max(avg);
+            gpu.encode_light_level_accumulate(&mut enc)?;
+            let sub = gpu.queue.submit([enc.finish()]);
+            in_flight.push_back(sub);
+
+            // Bound GPU queue depth without stalling per frame
+            if in_flight.len() >= 8
+                && let Some(oldest) = in_flight.pop_front()
+            {
+                let _ = gpu.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(oldest),
+                    timeout: None,
+                });
+            }
 
             count += 1;
-            if count.is_multiple_of(12) {
+            if count.is_multiple_of(progress_stride) {
                 let elapsed = t0.elapsed().as_secs_f32().max(0.001);
-                let _ = evt_tx.send(ExportProgressEvent::Progress {
+                let max_frac = if use_sampled { 1.0 } else { 0.99 };
+                emitter.send(ExportProgressEvent::Progress {
                     clip_path: clip.path.clone(),
                     queue_index,
                     queue_total,
                     phase: phase.clone(),
-                    fraction: (count as f32 / est_frames as f32).clamp(0.0, 0.99),
+                    fraction: (count as f32 / est_total as f32).clamp(0.0, max_frac),
                     fps: count as f32 / elapsed,
                 });
             }
         }
-    }
+        Ok(())
+    })();
 
+    drop(frame_rx);
+    let _ = dec_handle.join();
+    scan_res?;
+
+    let (max_cll, max_fall) = gpu.read_accumulated_light_levels()?;
     let cll_u16 = (max_cll.round() as u32).clamp(1, 10000) as u16;
     let fall_u16 = (max_fall.round() as u32).clamp(1, u32::from(cll_u16)) as u16;
 
@@ -489,12 +609,12 @@ fn run_nvencc_avhw_fast_path(
     job: &NvencExportJob,
     queue_index: usize,
     queue_total: usize,
-    evt_tx: &Sender<ExportProgressEvent>,
+    emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let args = job.build_nvencc_args();
-    let phase = "Encoding AV1 UHQ (NVEncC --avhw)...".to_owned();
-    let _ = evt_tx.send(ExportProgressEvent::Started {
+    let phase = Cow::Borrowed("Encoding AV1 UHQ (NVEncC --avhw)...");
+    emitter.send(ExportProgressEvent::Started {
         clip_path: job.source_video.clone(),
         queue_index,
         queue_total,
@@ -527,7 +647,7 @@ fn run_nvencc_avhw_fast_path(
             }
             let line = String::from_utf8_lossy(&buf);
             if let Some((pct, fps)) = parse_nvencc_progress(&line) {
-                let _ = evt_tx.send(ExportProgressEvent::Progress {
+                emitter.send(ExportProgressEvent::Progress {
                     clip_path: job.source_video.clone(),
                     queue_index,
                     queue_total,
@@ -554,17 +674,15 @@ fn run_nvencc_graded_p010_pipe(
     job: &NvencExportJob,
     clip: &MediaClipInfo,
     grade: &GradeParams,
-    trim_in: f64,
-    trim_out: f64,
-    has_trim: bool,
+    range: TrimRange,
     queue_index: usize,
     queue_total: usize,
-    evt_tx: &Sender<ExportProgressEvent>,
+    emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let args = job.build_nvencc_args();
-    let phase = "Grading & Encoding AV1 UHQ...".to_owned();
-    let _ = evt_tx.send(ExportProgressEvent::Started {
+    let phase = Cow::Borrowed("Grading & Encoding AV1 UHQ...");
+    emitter.send(ExportProgressEvent::Started {
         clip_path: job.source_video.clone(),
         queue_index,
         queue_total,
@@ -583,7 +701,7 @@ fn run_nvencc_graded_p010_pipe(
         .with_context(|| format!("Failed to launch {}", nvencc_bin.display()))?;
 
     // Drain stderr in background thread so NVEncC never blocks on stderr pipe buffer
-    let stderr_tail = Arc::new( std::sync::Mutex::new(String::new()) );
+    let stderr_tail = Arc::new(std::sync::Mutex::new(String::new()));
     let stderr_tail_bg = Arc::clone(&stderr_tail);
     let stderr_handle = child.stderr.take().map(|stderr| {
         thread::spawn(move || {
@@ -604,71 +722,78 @@ fn run_nvencc_graded_p010_pipe(
         })
     });
 
+    let (frame_rx, dec_handle) = spawn_decode_ahead(
+        clip.path.clone(),
+        DecodePlan::Sequential {
+            range,
+            fps: clip.fps(),
+        },
+        Arc::clone(cancel_flag),
+    );
+
     let pipe_res = (|| -> anyhow::Result<()> {
         let stdin = child.stdin.take().context("Missing NVEncC stdin pipe")?;
         let mut pipe_writer = BufWriter::with_capacity(8 * 1024 * 1024, stdin);
-
-        let mut dec = HardwareVideoDecoder::open(&clip.path)?;
-        let start_sec = if has_trim { trim_in } else { 0.0 };
-        let end_sec = if has_trim && trim_out > start_sec {
-            trim_out
-        } else {
-            clip.duration_sec.max(0.1)
-        };
-        let span_sec = (end_sec - start_sec).max(0.01);
-        let est_frames = ((span_sec * clip.fps()).round() as u64).max(1);
-
-        if start_sec > 0.005 {
-            dec.seek_keyframe_before(start_sec);
-        }
+        let est_frames = ((range.span_sec() * clip.fps()).round() as u64).max(1);
 
         let t0 = Instant::now();
         let mut encoded_frames = 0_usize;
+        let mut pending: Option<P010ReadbackTicket> = None;
 
-        while let Some(frame) = dec.decode_next_video_frame()? {
+        for (submitted_frames, frame_res) in frame_rx.iter().enumerate() {
             if cancel_flag.load(Ordering::SeqCst) {
+                drop(pending);
                 bail!("Export cancelled");
             }
-            if has_trim && frame.pts_sec + (0.5 / clip.fps().max(1.0)) < start_sec {
-                continue;
-            }
-            if has_trim && frame.pts_sec > end_sec {
-                break;
-            }
+            let frame = frame_res?;
 
             gpu.upload_frame(&frame);
-            let slot = encoded_frames & 1;
+            let slot = submitted_frames & 1;
             let mut enc = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             gpu.encode_grade_pass(&mut enc, grade, clip.detected_profile, frame.full_range)?;
             gpu.encode_pack_p010(&mut enc, slot)?;
-            gpu.queue.submit([enc.finish()]);
+            let sub = gpu.queue.submit([enc.finish()]);
+            let next_ticket = gpu.begin_p010_readback(slot, sub)?;
 
-            gpu.read_packed_p010_into(slot, |bytes| {
+            // Drain previous slot while the GPU grades & packs the current frame in the other slot
+            if let Some(prev_ticket) = pending.replace(next_ticket) {
+                gpu.finish_p010_readback(prev_ticket, |bytes| {
+                    pipe_writer
+                        .write_all(bytes)
+                        .context("Failed writing P010 frame to NVEncC64.exe stdin")
+                })?;
+                encoded_frames += 1;
+                if encoded_frames.is_multiple_of(6) {
+                    let elapsed = t0.elapsed().as_secs_f32().max(0.001);
+                    emitter.send(ExportProgressEvent::Progress {
+                        clip_path: job.source_video.clone(),
+                        queue_index,
+                        queue_total,
+                        phase: phase.clone(),
+                        fraction: (encoded_frames as f32 / est_frames as f32).clamp(0.0, 0.99),
+                        fps: encoded_frames as f32 / elapsed,
+                    });
+                }
+            }
+        }
+
+        if let Some(last_ticket) = pending.take() {
+            gpu.finish_p010_readback(last_ticket, |bytes| {
                 pipe_writer
                     .write_all(bytes)
                     .context("Failed writing P010 frame to NVEncC64.exe stdin")
             })?;
-
-            encoded_frames += 1;
-            if encoded_frames.is_multiple_of(6) {
-                let elapsed = t0.elapsed().as_secs_f32().max(0.001);
-                let _ = evt_tx.send(ExportProgressEvent::Progress {
-                    clip_path: job.source_video.clone(),
-                    queue_index,
-                    queue_total,
-                    phase: phase.clone(),
-                    fraction: (encoded_frames as f32 / est_frames as f32).clamp(0.0, 0.99),
-                    fps: encoded_frames as f32 / elapsed,
-                });
-            }
         }
 
         pipe_writer.flush()?;
         drop(pipe_writer); // Close stdin so NVEncC flushes lookahead & muxes output MP4
         Ok(())
     })();
+
+    drop(frame_rx);
+    let _ = dec_handle.join();
 
     if pipe_res.is_err() {
         let _ = child.kill();
@@ -701,7 +826,7 @@ pub fn resolve_nvencc_path() -> PathBuf {
     PathBuf::from("NVEncC64.exe")
 }
 
-/// Copies both `CreationTime` and `LastWriteTime` from `src` onto `dst` (matching the PowerShell script).
+/// Copies both `CreationTime` and `LastWriteTime` from `src` onto `dst`.
 pub fn sync_file_timestamps(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let meta = std::fs::metadata(src)
         .with_context(|| format!("Failed to read metadata of {}", src.display()))?;

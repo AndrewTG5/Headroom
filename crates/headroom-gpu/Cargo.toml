@@ -12,4 +12,8 @@ tracing.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+headroom-core = { path = "../headroom-core", features = ["test-ref"] }
 pollster = "0.4"
+
+[lints]
+workspace = true

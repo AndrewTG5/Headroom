@@ -18,19 +18,8 @@ struct HistParams {
 
 var<workgroup> local_bins: array<atomic<u32>, 1024>;
 
-const PQ_M1: f32 = 0.1593017578125;
-const PQ_M2: f32 = 78.84375;
-const PQ_C1: f32 = 0.8359375;
-const PQ_C2: f32 = 18.8515625;
-const PQ_C3: f32 = 18.6875;
-
 fn nits_to_pq_bin(nits: f32) -> u32 {
-    if nits <= 0.0 {
-        return 0u;
-    }
-    let y = clamp(nits / 10000.0, 0.0, 1.0);
-    let ym = pow(y, PQ_M1);
-    let pq = pow((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), PQ_M2);
+    let pq = nits_to_pq(nits);
     return min(u32(round(clamp(pq, 0.0, 1.0) * 255.0)), 255u);
 }
 
@@ -49,7 +38,7 @@ fn main(
     let py = gid.y * params.stride;
     if px < params.width && py < params.height {
         let nits = max(textureLoad(graded_tex, vec2<i32>(i32(px), i32(py)), 0).xyz, vec3<f32>(0.0));
-        let luma = 0.2627 * nits.x + 0.6780 * nits.y + 0.0593 * nits.z;
+        let luma = dot(BT2100_LUMA, nits);
 
         let rb = nits_to_pq_bin(nits.x);
         let gb = nits_to_pq_bin(nits.y);

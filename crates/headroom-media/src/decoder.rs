@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ffmpeg_next as ffmpeg;
-use headroom_gpu::{DecodedYuvFrame, YuvPixelFormat};
+use headroom_gpu::{DecodedYuvFrame, PlaneStorage, YuvPixelFormat};
 
 use crate::audio::AudioPlaybackEngine;
-use crate::ensure_ffmpeg_init;
+use crate::{Waker, ensure_ffmpeg_init};
 
 /// Commands sent from the UI to the background media playback / scrubbing worker.
 pub enum PlayerCommand {
@@ -44,12 +44,16 @@ pub struct InteractivePlayer {
 
 impl InteractivePlayer {
     pub fn new() -> Self {
+        Self::with_waker(None)
+    }
+
+    pub fn with_waker(waker: Option<Waker>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::sync_channel(2);
 
         let worker = thread::Builder::new()
             .name("headroom-media-player".into())
-            .spawn(move || player_worker_loop(cmd_rx, evt_tx))
+            .spawn(move || player_worker_loop(cmd_rx, evt_tx, waker))
             .expect("spawn media player thread");
 
         Self {
@@ -80,12 +84,36 @@ impl InteractivePlayer {
     }
 }
 
+impl Default for InteractivePlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for InteractivePlayer {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(PlayerCommand::Shutdown);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Zero-copy `PlaneStorage` backed directly by a host-RAM FFmpeg `AVFrame`.
+struct AvFramePlanes(ffmpeg::util::frame::Video);
+
+// SAFETY: `AvFramePlanes` exclusively wraps a software (host-RAM) `AVFrame` whose underlying
+// `AVBufferRef` data buffers are atomically reference-counted by libavutil. Once moved into
+// `AvFramePlanes`, no other thread accesses the `AVFrame` struct itself, and dropping it calls
+// `av_frame_free` safely from whichever thread drops `DecodedYuvFrame`.
+unsafe impl Send for AvFramePlanes {}
+
+impl PlaneStorage for AvFramePlanes {
+    fn plane(&self, idx: usize) -> (&[u8], usize) {
+        if idx >= self.0.planes() {
+            return (&[], 0);
+        }
+        (self.0.data(idx), self.0.stride(idx))
     }
 }
 
@@ -97,6 +125,8 @@ pub struct HardwareVideoDecoder {
     video_tb_sec: f64,
     video_dec: ffmpeg::decoder::Video,
     hw_device_ctx: *mut ffmpeg::ffi::AVBufferRef,
+    raw_vframe: ffmpeg::util::frame::Video,
+    fallback_scaler: Option<(ffmpeg::format::Pixel, u32, u32, ffmpeg::software::scaling::Context)>,
     full_range: bool,
     fps: f64,
     duration_sec: f64,
@@ -161,6 +191,8 @@ impl HardwareVideoDecoder {
             video_tb_sec,
             video_dec,
             hw_device_ctx,
+            raw_vframe: ffmpeg::util::frame::Video::empty(),
+            fallback_scaler: None,
             full_range,
             fps,
             duration_sec,
@@ -215,47 +247,164 @@ impl HardwareVideoDecoder {
 
     /// Decodes the next video frame in presentation order.
     pub fn decode_next_video_frame(&mut self) -> anyhow::Result<Option<DecodedYuvFrame>> {
-        let mut raw_vframe = ffmpeg::util::frame::Video::empty();
-        let mut sw_vframe = ffmpeg::util::frame::Video::empty();
-
-        if self.video_dec.receive_frame(&mut raw_vframe).is_ok() {
-            return convert_av_frame_to_yuv(
-                &raw_vframe,
-                &mut sw_vframe,
-                self.video_tb_sec,
-                self.full_range,
-            )
-            .map(Some);
+        if self.video_dec.receive_frame(&mut self.raw_vframe).is_ok() {
+            return self.take_current_frame().map(Some);
         }
 
         for (stream, packet) in self.ictx.packets() {
             if stream.index() == self.video_stream_idx
                 && self.video_dec.send_packet(&packet).is_ok()
-                && self.video_dec.receive_frame(&mut raw_vframe).is_ok()
+                && self.video_dec.receive_frame(&mut self.raw_vframe).is_ok()
             {
-                return convert_av_frame_to_yuv(
-                    &raw_vframe,
-                    &mut sw_vframe,
-                    self.video_tb_sec,
-                    self.full_range,
-                )
-                .map(Some);
+                return self.take_current_frame().map(Some);
             }
         }
 
         let _ = self.video_dec.send_eof();
-        if self.video_dec.receive_frame(&mut raw_vframe).is_ok() {
-            return convert_av_frame_to_yuv(
-                &raw_vframe,
-                &mut sw_vframe,
-                self.video_tb_sec,
-                self.full_range,
-            )
-            .map(Some);
+        if self.video_dec.receive_frame(&mut self.raw_vframe).is_ok() {
+            return self.take_current_frame().map(Some);
         }
 
         self.at_eof = true;
         Ok(None)
+    }
+
+    fn take_current_frame(&mut self) -> anyhow::Result<DecodedYuvFrame> {
+        let raw_pts = unsafe {
+            let best = (*self.raw_vframe.as_ptr()).best_effort_timestamp;
+            if best != ffmpeg::ffi::AV_NOPTS_VALUE {
+                best
+            } else {
+                self.raw_vframe.pts().unwrap_or(0)
+            }
+        };
+        let pts_sec = (raw_pts as f64 * self.video_tb_sec).max(0.0);
+
+        let is_hw_frame = unsafe { !(*self.raw_vframe.as_ptr()).hw_frames_ctx.is_null() };
+        let sw_frame = if is_hw_frame {
+            let mut transferred = ffmpeg::util::frame::Video::empty();
+            unsafe {
+                let err = ffmpeg::ffi::av_hwframe_transfer_data(
+                    transferred.as_mut_ptr(),
+                    self.raw_vframe.as_ptr(),
+                    0,
+                );
+                if err < 0 {
+                    anyhow::bail!("av_hwframe_transfer_data failed with error {err}");
+                }
+            }
+            transferred
+        } else {
+            std::mem::replace(&mut self.raw_vframe, ffmpeg::util::frame::Video::empty())
+        };
+
+        let width = sw_frame.width();
+        let height = sw_frame.height();
+        let full_range = self.full_range
+            || matches!(sw_frame.color_range(), ffmpeg::util::color::Range::JPEG);
+        let fmt = sw_frame.format();
+
+        match fmt {
+            ffmpeg::format::Pixel::YUV422P10LE => Ok(DecodedYuvFrame::new(
+                width,
+                height,
+                pts_sec,
+                YuvPixelFormat::Yuv422P10Le,
+                full_range,
+                Box::new(AvFramePlanes(sw_frame)),
+            )),
+            ffmpeg::format::Pixel::YUV420P10LE => Ok(DecodedYuvFrame::new(
+                width,
+                height,
+                pts_sec,
+                YuvPixelFormat::Yuv420P10Le,
+                full_range,
+                Box::new(AvFramePlanes(sw_frame)),
+            )),
+            ffmpeg::format::Pixel::P210LE => Ok(DecodedYuvFrame::new(
+                width,
+                height,
+                pts_sec,
+                YuvPixelFormat::P210Le,
+                full_range,
+                Box::new(AvFramePlanes(sw_frame)),
+            )),
+            ffmpeg::format::Pixel::P010LE => Ok(DecodedYuvFrame::new(
+                width,
+                height,
+                pts_sec,
+                YuvPixelFormat::P010Le,
+                full_range,
+                Box::new(AvFramePlanes(sw_frame)),
+            )),
+            ffmpeg::format::Pixel::NV12 => {
+                let y_plane = widen_u8_plane(&sw_frame, 0, width as usize, height as usize, 8);
+                let uv_plane = widen_u8_plane(
+                    &sw_frame,
+                    1,
+                    ((width / 2) * 2) as usize,
+                    (height / 2) as usize,
+                    8,
+                );
+                Ok(DecodedYuvFrame::from_tight_planes(
+                    width,
+                    height,
+                    pts_sec,
+                    YuvPixelFormat::P010Le,
+                    full_range,
+                    y_plane,
+                    uv_plane,
+                    Vec::new(),
+                ))
+            }
+            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
+                let y_plane = widen_u8_plane(&sw_frame, 0, width as usize, height as usize, 0);
+                let u_plane =
+                    widen_u8_plane(&sw_frame, 1, (width / 2) as usize, (height / 2) as usize, 0);
+                let v_plane =
+                    widen_u8_plane(&sw_frame, 2, (width / 2) as usize, (height / 2) as usize, 0);
+                Ok(DecodedYuvFrame::from_tight_planes(
+                    width,
+                    height,
+                    pts_sec,
+                    YuvPixelFormat::Yuv420P8,
+                    full_range,
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                ))
+            }
+            other => {
+                let needs_new = self
+                    .fallback_scaler
+                    .as_ref()
+                    .is_none_or(|(pf, w, h, _)| *pf != other || *w != width || *h != height);
+                if needs_new {
+                    let scaler = ffmpeg::software::scaling::Context::get(
+                        other,
+                        width,
+                        height,
+                        ffmpeg::format::Pixel::YUV422P10LE,
+                        width,
+                        height,
+                        ffmpeg::software::scaling::Flags::BILINEAR,
+                    )
+                    .with_context(|| format!("Unsupported pixel format {other:?}"))?;
+                    self.fallback_scaler = Some((other, width, height, scaler));
+                }
+                let scaler = &mut self.fallback_scaler.as_mut().unwrap().3;
+                let mut converted = ffmpeg::util::frame::Video::empty();
+                scaler.run(&sw_frame, &mut converted)?;
+                Ok(DecodedYuvFrame::new(
+                    width,
+                    height,
+                    pts_sec,
+                    YuvPixelFormat::Yuv422P10Le,
+                    full_range,
+                    Box::new(AvFramePlanes(converted)),
+                ))
+            }
+        }
     }
 }
 
@@ -294,197 +443,45 @@ fn try_attach_hardware_device(
     ptr::null_mut()
 }
 
-fn convert_av_frame_to_yuv(
-    raw: &ffmpeg::util::frame::Video,
-    sw_scratch: &mut ffmpeg::util::frame::Video,
-    tb_sec: f64,
-    default_full_range: bool,
-) -> anyhow::Result<DecodedYuvFrame> {
-    let is_hw_frame = unsafe { !(*raw.as_ptr()).hw_frames_ctx.is_null() };
-    let src_frame: &ffmpeg::util::frame::Video = if is_hw_frame {
-        unsafe {
-            ffmpeg::ffi::av_frame_unref(sw_scratch.as_mut_ptr());
-            let err = ffmpeg::ffi::av_hwframe_transfer_data(
-                sw_scratch.as_mut_ptr(),
-                raw.as_ptr(),
-                0,
-            );
-            if err < 0 {
-                anyhow::bail!("av_hwframe_transfer_data failed with error {err}");
-            }
-        }
-        sw_scratch
-    } else {
-        raw
-    };
-
-    let raw_pts = unsafe {
-        let best = (*raw.as_ptr()).best_effort_timestamp;
-        if best != ffmpeg::ffi::AV_NOPTS_VALUE {
-            best
-        } else {
-            raw.pts().unwrap_or(0)
-        }
-    };
-    let pts_sec = (raw_pts as f64 * tb_sec).max(0.0);
-    let width = src_frame.width();
-    let height = src_frame.height();
-    let full_range = default_full_range
-        || matches!(src_frame.color_range(), ffmpeg::util::color::Range::JPEG);
-
-    let fmt = src_frame.format();
-    match fmt {
-        ffmpeg::format::Pixel::YUV422P10LE => Ok(DecodedYuvFrame {
-            width,
-            height,
-            pts_sec,
-            format: YuvPixelFormat::Yuv422P10Le,
-            full_range,
-            y_plane: pack_plane_tight(src_frame, 0, (width * 2) as usize, height as usize),
-            u_plane: pack_plane_tight(src_frame, 1, ((width / 2) * 2) as usize, height as usize),
-            v_plane: pack_plane_tight(src_frame, 2, ((width / 2) * 2) as usize, height as usize),
-        }),
-        ffmpeg::format::Pixel::YUV420P10LE => Ok(DecodedYuvFrame {
-            width,
-            height,
-            pts_sec,
-            format: YuvPixelFormat::Yuv420P10Le,
-            full_range,
-            y_plane: pack_plane_tight(src_frame, 0, (width * 2) as usize, height as usize),
-            u_plane: pack_plane_tight(
-                src_frame,
-                1,
-                ((width / 2) * 2) as usize,
-                (height / 2) as usize,
-            ),
-            v_plane: pack_plane_tight(
-                src_frame,
-                2,
-                ((width / 2) * 2) as usize,
-                (height / 2) as usize,
-            ),
-        }),
-        ffmpeg::format::Pixel::P210LE => Ok(DecodedYuvFrame {
-            width,
-            height,
-            pts_sec,
-            format: YuvPixelFormat::P210Le,
-            full_range,
-            y_plane: pack_plane_tight(src_frame, 0, (width * 2) as usize, height as usize),
-            u_plane: pack_plane_tight(src_frame, 1, ((width / 2) * 4) as usize, height as usize),
-            v_plane: Vec::new(),
-        }),
-        ffmpeg::format::Pixel::P010LE => Ok(DecodedYuvFrame {
-            width,
-            height,
-            pts_sec,
-            format: YuvPixelFormat::P010Le,
-            full_range,
-            y_plane: pack_plane_tight(src_frame, 0, (width * 2) as usize, height as usize),
-            u_plane: pack_plane_tight(
-                src_frame,
-                1,
-                ((width / 2) * 4) as usize,
-                (height / 2) as usize,
-            ),
-            v_plane: Vec::new(),
-        }),
-        ffmpeg::format::Pixel::NV12 => {
-            let y8 = pack_plane_tight(src_frame, 0, width as usize, height as usize);
-            let uv8 = pack_plane_tight(
-                src_frame,
-                1,
-                ((width / 2) * 2) as usize,
-                (height / 2) as usize,
-            );
-            let y16: Vec<u16> = y8.into_iter().map(|b| (u16::from(b)) << 8).collect();
-            let uv16: Vec<u16> = uv8.into_iter().map(|b| (u16::from(b)) << 8).collect();
-            Ok(DecodedYuvFrame {
-                width,
-                height,
-                pts_sec,
-                format: YuvPixelFormat::P010Le,
-                full_range,
-                y_plane: bytemuck::cast_slice(&y16).to_vec(),
-                u_plane: bytemuck::cast_slice(&uv16).to_vec(),
-                v_plane: Vec::new(),
-            })
-        }
-        ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
-            let y8 = pack_plane_tight(src_frame, 0, width as usize, height as usize);
-            let u8p = pack_plane_tight(src_frame, 1, (width / 2) as usize, (height / 2) as usize);
-            let v8p = pack_plane_tight(src_frame, 2, (width / 2) as usize, (height / 2) as usize);
-            let y16: Vec<u16> = y8.into_iter().map(u16::from).collect();
-            let u16p: Vec<u16> = u8p.into_iter().map(u16::from).collect();
-            let v16p: Vec<u16> = v8p.into_iter().map(u16::from).collect();
-            Ok(DecodedYuvFrame {
-                width,
-                height,
-                pts_sec,
-                format: YuvPixelFormat::Yuv420P8,
-                full_range,
-                y_plane: bytemuck::cast_slice(&y16).to_vec(),
-                u_plane: bytemuck::cast_slice(&u16p).to_vec(),
-                v_plane: bytemuck::cast_slice(&v16p).to_vec(),
-            })
-        }
-        other => {
-            let mut scaler = ffmpeg::software::scaling::Context::get(
-                other,
-                width,
-                height,
-                ffmpeg::format::Pixel::YUV422P10LE,
-                width,
-                height,
-                ffmpeg::software::scaling::Flags::BILINEAR,
-            )
-            .with_context(|| format!("Unsupported pixel format {other:?}"))?;
-            let mut converted = ffmpeg::util::frame::Video::empty();
-            scaler.run(src_frame, &mut converted)?;
-            Ok(DecodedYuvFrame {
-                width,
-                height,
-                pts_sec,
-                format: YuvPixelFormat::Yuv422P10Le,
-                full_range,
-                y_plane: pack_plane_tight(&converted, 0, (width * 2) as usize, height as usize),
-                u_plane: pack_plane_tight(
-                    &converted,
-                    1,
-                    ((width / 2) * 2) as usize,
-                    height as usize,
-                ),
-                v_plane: pack_plane_tight(
-                    &converted,
-                    2,
-                    ((width / 2) * 2) as usize,
-                    height as usize,
-                ),
-            })
-        }
-    }
-}
-
-fn pack_plane_tight(
+fn widen_u8_plane(
     frame: &ffmpeg::util::frame::Video,
     plane: usize,
-    row_bytes: usize,
+    row_samples: usize,
     rows: usize,
+    left_shift: u32,
 ) -> Vec<u8> {
     let stride = frame.stride(plane);
     let data = frame.data(plane);
-    if stride == row_bytes {
-        return data[..row_bytes * rows].to_vec();
-    }
-    let mut out = Vec::with_capacity(row_bytes * rows);
+    let mut out = Vec::with_capacity(row_samples * rows * 2);
     for r in 0..rows {
-        let start = r * stride;
-        out.extend_from_slice(&data[start..start + row_bytes]);
+        let row = &data[r * stride..r * stride + row_samples];
+        for &b in row {
+            out.extend_from_slice(&(u16::from(b) << left_shift).to_le_bytes());
+        }
     }
     out
 }
 
-fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<PlayerEvent>) {
+fn player_worker_loop(
+    cmd_rx: Receiver<PlayerCommand>,
+    evt_tx: SyncSender<PlayerEvent>,
+    waker: Option<Waker>,
+) {
+    let emit_try = |evt: PlayerEvent| {
+        if evt_tx.try_send(evt).is_ok()
+            && let Some(w) = &waker
+        {
+            w();
+        }
+    };
+    let emit_blocking = |evt: PlayerEvent| {
+        if evt_tx.send(evt).is_ok()
+            && let Some(w) = &waker
+        {
+            w();
+        }
+    };
+
     let audio = AudioPlaybackEngine::new();
     let mut decoder: Option<HardwareVideoDecoder> = None;
     let mut playing = false;
@@ -535,20 +532,20 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                                 Ok(Some(frame)) => {
                                     current_pts = frame.pts_sec;
                                     audio.open(path, current_pts, tout);
-                                    let _ = evt_tx.try_send(PlayerEvent::Frame(frame));
+                                    emit_try(PlayerEvent::Frame(frame));
                                 }
                                 Ok(None) => {
                                     audio.open(path, start_t, tout);
                                 }
                                 Err(e) => {
-                                    let _ = evt_tx.try_send(PlayerEvent::Error(format!("{e:#}")));
+                                    emit_try(PlayerEvent::Error(format!("{e:#}")));
                                 }
                             }
                             decoder = Some(dec);
                         }
                         Err(e) => {
                             decoder = None;
-                            let _ = evt_tx.try_send(PlayerEvent::Error(format!("{e:#}")));
+                            emit_try(PlayerEvent::Error(format!("{e:#}")));
                         }
                     }
                 }
@@ -609,11 +606,11 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                     audio.seek(current_pts);
                     wall_start = Instant::now();
                     pts_at_wall_start = current_pts;
-                    let _ = evt_tx.send(PlayerEvent::Frame(frame));
+                    emit_blocking(PlayerEvent::Frame(frame));
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = evt_tx.try_send(PlayerEvent::Error(format!("{e:#}")));
+                    emit_try(PlayerEvent::Error(format!("{e:#}")));
                 }
             }
         }
@@ -628,7 +625,7 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                         playing = false;
                         reached_end = true;
                         audio.set_playing(false);
-                        let _ = evt_tx.try_send(PlayerEvent::PlaybackEnded(tout));
+                        emit_try(PlayerEvent::PlaybackEnded(tout));
                         continue;
                     }
 
@@ -646,7 +643,7 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
 
                     current_pts = pts;
                     frames_since_play += 1;
-                    let _ = evt_tx.try_send(PlayerEvent::Frame(frame));
+                    emit_try(PlayerEvent::Frame(frame));
                 }
                 Ok(None) => {
                     let start_t = trim_in_sec.unwrap_or(0.0);
@@ -660,19 +657,19 @@ fn player_worker_loop(cmd_rx: Receiver<PlayerCommand>, evt_tx: SyncSender<Player
                             wall_start = Instant::now();
                             pts_at_wall_start = current_pts;
                             frames_since_play = 1;
-                            let _ = evt_tx.send(PlayerEvent::Frame(first_frame));
+                            emit_blocking(PlayerEvent::Frame(first_frame));
                             continue;
                         }
                     }
                     playing = false;
                     reached_end = true;
                     audio.set_playing(false);
-                    let _ = evt_tx.try_send(PlayerEvent::PlaybackEnded(current_pts));
+                    emit_try(PlayerEvent::PlaybackEnded(current_pts));
                 }
                 Err(e) => {
                     playing = false;
                     audio.set_playing(false);
-                    let _ = evt_tx.try_send(PlayerEvent::Error(format!("{e:#}")));
+                    emit_try(PlayerEvent::Error(format!("{e:#}")));
                 }
             }
         }

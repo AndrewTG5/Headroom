@@ -49,8 +49,9 @@ mod tests {
     use std::path::PathBuf;
 
     use headroom_core::{
-        CubeLut, GradeParams, InputColorProfile, ResolvedColorProfile, linear_to_clog3, nits_to_pq,
-        pq_to_nits,
+        CubeLut, GradeParams, InputColorProfile, PeakRolloff, ResolvedColorProfile,
+        apply_post_lut_hdr_trim, linear_to_clog3, mat3_mul_vec, nits_to_pq, pq_to_nits,
+        white_balance_matrix,
     };
 
     use super::*;
@@ -73,16 +74,16 @@ mod tests {
         let u_u16 = vec![512_u16; (cw * height) as usize];
         let v_u16 = vec![512_u16; (cw * height) as usize];
 
-        DecodedYuvFrame {
+        DecodedYuvFrame::from_tight_planes(
             width,
             height,
-            pts_sec: 0.0,
-            format: YuvPixelFormat::Yuv422P10Le,
-            full_range: false,
-            y_plane: bytemuck::cast_slice(&y_u16).to_vec(),
-            u_plane: bytemuck::cast_slice(&u_u16).to_vec(),
-            v_plane: bytemuck::cast_slice(&v_u16).to_vec(),
-        }
+            0.0,
+            YuvPixelFormat::Yuv422P10Le,
+            false,
+            bytemuck::cast_slice(&y_u16).to_vec(),
+            bytemuck::cast_slice(&u_u16).to_vec(),
+            bytemuck::cast_slice(&v_u16).to_vec(),
+        )
     }
 
     #[test]
@@ -264,16 +265,16 @@ mod tests {
             u_u16[25 * half_w + cx] = 612;
         }
 
-        let frame = DecodedYuvFrame {
+        let frame = DecodedYuvFrame::from_tight_planes(
             width,
             height,
-            pts_sec: 0.0,
-            format: YuvPixelFormat::Yuv422P10Le,
-            full_range: false,
-            y_plane: bytemuck::cast_slice(&y_u16).to_vec(),
-            u_plane: bytemuck::cast_slice(&u_u16).to_vec(),
-            v_plane: bytemuck::cast_slice(&v_u16).to_vec(),
-        };
+            0.0,
+            YuvPixelFormat::Yuv422P10Le,
+            false,
+            bytemuck::cast_slice(&y_u16).to_vec(),
+            bytemuck::cast_slice(&u_u16).to_vec(),
+            bytemuck::cast_slice(&v_u16).to_vec(),
+        );
         engine.upload_frame(&frame);
 
         let params = GradeParams::default();
@@ -334,5 +335,153 @@ mod tests {
         for (row, cr) in [(0, cr_0), (3, cr_3), (4, cr_4), (5, cr_5), (11, cr_11), (12, cr_12), (13, cr_13), (14, cr_14)] {
             assert!((cr - 512).abs() <= 1, "expected neutral cr at cy={row}, got {cr}");
         }
+    }
+
+    #[test]
+    fn grade_matches_cpu_reference_fast_and_slow_paths() {
+        let mut engine = pollster::block_on(create_headless_engine()).expect("headless gpu");
+
+        // Build a 64x16 PQ ramp frame with 8 vertical 8px-wide bands spanning dark -> 2000 nits
+        let width = 64_u32;
+        let height = 16_u32;
+        let sample_nits: [f32; 8] = [0.5, 5.0, 20.0, 36.5, 100.0, 203.0, 800.0, 2000.0];
+        let mut y_u16 = vec![64_u16; (width * height) as usize];
+        let u_u16 = vec![512_u16; ((width / 2) * height) as usize];
+        let v_u16 = vec![512_u16; ((width / 2) * height) as usize];
+        let mut exact_input_nits = [0.0_f32; 8];
+
+        for (band, &nits) in sample_nits.iter().enumerate() {
+            let code10 = (64.0 + 876.0 * nits_to_pq(nits)).round().clamp(64.0, 940.0) as u16;
+            let quantized_pq = (f32::from(code10) - 64.0) / 876.0;
+            exact_input_nits[band] = pq_to_nits(quantized_pq);
+            for row in 0..height {
+                for dx in 0..8_u32 {
+                    y_u16[(row * width + (band as u32) * 8 + dx) as usize] = code10;
+                }
+            }
+        }
+
+        let frame = DecodedYuvFrame::from_tight_planes(
+            width,
+            height,
+            0.0,
+            YuvPixelFormat::Yuv422P10Le,
+            false,
+            bytemuck::cast_slice(&y_u16).to_vec(),
+            bytemuck::cast_slice(&u_u16).to_vec(),
+            bytemuck::cast_slice(&v_u16).to_vec(),
+        );
+        engine.upload_frame(&frame);
+
+        let cases = [
+            (
+                "fast_path_no_tonal_zones",
+                GradeParams {
+                    wb_temp: 20.0,
+                    wb_tint: -10.0,
+                    exposure_ev: 0.4,
+                    saturation: 15.0,
+                    vibrance: 20.0,
+                    peak_rolloff: PeakRolloff::Nits1000,
+                    ..Default::default()
+                },
+            ),
+            (
+                "slow_path_with_tonal_zones",
+                GradeParams {
+                    wb_temp: -15.0,
+                    exposure_ev: -0.25,
+                    contrast: 22.0,
+                    highlights: -30.0,
+                    shadows: 25.0,
+                    blacks: -10.0,
+                    saturation: 10.0,
+                    peak_rolloff: PeakRolloff::Nits2000,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (name, params) in &cases {
+            let mut enc = engine
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            engine
+                .encode_grade_pass(&mut enc, params, ResolvedColorProfile::HdrPqBt2020, false)
+                .unwrap();
+            engine.queue.submit([enc.finish()]);
+
+            let wb = white_balance_matrix(
+                ResolvedColorProfile::HdrPqBt2020,
+                params.wb_temp,
+                params.wb_tint,
+            );
+            let exp_gain = 2.0_f32.powf(params.exposure_ev);
+
+            for (band, &in_nits) in exact_input_nits.iter().enumerate() {
+                let px_x = (band as u32) * 8 + 4;
+                let gpu_rgb = engine.probe_graded_pixel_nits(px_x, 8).unwrap();
+
+                let adapted = mat3_mul_vec(wb, [in_nits, in_nits, in_nits]);
+                let pre = [
+                    (adapted[0] * exp_gain).clamp(0.0, 10000.0),
+                    (adapted[1] * exp_gain).clamp(0.0, 10000.0),
+                    (adapted[2] * exp_gain).clamp(0.0, 10000.0),
+                ];
+                let cpu_rgb = apply_post_lut_hdr_trim(pre, params);
+
+                for ch in 0..3 {
+                    let tol = cpu_rgb[ch] * 0.005 + 0.05;
+                    assert!(
+                        (gpu_rgb[ch] - cpu_rgb[ch]).abs() <= tol,
+                        "{name} band {band} ch {ch}: GPU={} vs CPU={} (tol={tol})",
+                        gpu_rgb[ch],
+                        cpu_rgb[ch]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accumulated_light_levels_track_max_across_frames() {
+        let mut engine = pollster::block_on(create_headless_engine()).expect("headless gpu");
+        let params = GradeParams::default();
+
+        // Three frames: (peak, avg) roughly (400, 300), (1500, 800), (900, 900)
+        // Running max across all three must be MaxCLL ~ 1500, MaxFALL ~ 900!
+        let frames = [
+            make_neutral_yuv422p10_frame(64, 64, nits_to_pq(400.0), nits_to_pq(200.0)),
+            make_neutral_yuv422p10_frame(64, 64, nits_to_pq(1500.0), nits_to_pq(100.0)),
+            make_neutral_yuv422p10_frame(64, 64, nits_to_pq(900.0), nits_to_pq(900.0)),
+        ];
+
+        let mut reset_enc = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        engine.reset_light_level_accumulator(&mut reset_enc);
+        engine.queue.submit([reset_enc.finish()]);
+
+        for f in &frames {
+            engine.upload_frame(f);
+            let mut enc = engine
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            engine
+                .encode_grade_pass(&mut enc, &params, ResolvedColorProfile::HdrPqBt2020, false)
+                .unwrap();
+            engine.encode_light_level_accumulate(&mut enc).unwrap();
+            engine.queue.submit([enc.finish()]);
+        }
+
+        let (max_cll, max_fall) = engine.read_accumulated_light_levels().unwrap();
+        assert!(
+            (max_cll - 1500.0).abs() < 10.0,
+            "Expected accumulated MaxCLL ~1500, got {max_cll}"
+        );
+        assert!(
+            (max_fall - 900.0).abs() < 8.0,
+            "Expected accumulated MaxFALL ~900, got {max_fall}"
+        );
     }
 }

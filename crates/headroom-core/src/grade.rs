@@ -51,24 +51,27 @@ impl InputColorProfile {
         Self::CLog3Bt709,
     ];
 
-    pub fn resolve(self, detected: ResolvedColorProfile) -> ResolvedColorProfile {
+    pub fn fixed(self) -> Option<ResolvedColorProfile> {
         match self {
-            Self::Auto => detected,
-            Self::HdrPqBt2020 => ResolvedColorProfile::HdrPqBt2020,
-            Self::CLog3CinemaGamut => ResolvedColorProfile::CLog3CinemaGamut,
-            Self::CLog3Bt2020 => ResolvedColorProfile::CLog3Bt2020,
-            Self::CLog3Bt709 => ResolvedColorProfile::CLog3Bt709,
+            Self::Auto => None,
+            Self::HdrPqBt2020 => Some(ResolvedColorProfile::HdrPqBt2020),
+            Self::CLog3CinemaGamut => Some(ResolvedColorProfile::CLog3CinemaGamut),
+            Self::CLog3Bt2020 => Some(ResolvedColorProfile::CLog3Bt2020),
+            Self::CLog3Bt709 => Some(ResolvedColorProfile::CLog3Bt709),
         }
     }
 
+    pub fn resolve(self, detected: ResolvedColorProfile) -> ResolvedColorProfile {
+        self.fixed().unwrap_or(detected)
+    }
+
     pub fn label(self, detected: Option<ResolvedColorProfile>) -> String {
-        match (self, detected) {
-            (Self::Auto, Some(det)) => format!("Auto ({})", det.label()),
-            (Self::Auto, None) => "Auto".to_owned(),
-            (Self::HdrPqBt2020, _) => "HDR PQ (BT.2020)".to_owned(),
-            (Self::CLog3CinemaGamut, _) => "C-Log 3 (Cinema Gamut)".to_owned(),
-            (Self::CLog3Bt2020, _) => "C-Log 3 (BT.2020)".to_owned(),
-            (Self::CLog3Bt709, _) => "C-Log 3 (BT.709)".to_owned(),
+        match self.fixed() {
+            Some(profile) => profile.label().to_owned(),
+            None => match detected {
+                Some(det) => format!("Auto ({})", det.label()),
+                None => "Auto".to_owned(),
+            },
         }
     }
 }
@@ -156,6 +159,52 @@ impl Default for GradeParams {
 }
 
 impl GradeParams {
+    pub fn has_active_lut(&self) -> bool {
+        self.lut_path.is_some() && self.lut_strength > 1e-5
+    }
+
+    pub fn has_pre_lut_adjustments(&self) -> bool {
+        self.wb_temp.abs() > 1e-4 || self.wb_tint.abs() > 1e-4 || self.exposure_ev.abs() > 1e-4
+    }
+
+    pub fn has_tonal_zone_adjustments(&self) -> bool {
+        self.contrast.abs() > 1e-4
+            || self.highlights.abs() > 1e-4
+            || self.shadows.abs() > 1e-4
+            || self.blacks.abs() > 1e-4
+    }
+
+    pub fn has_post_lut_adjustments(&self) -> bool {
+        self.has_tonal_zone_adjustments()
+            || self.vibrance.abs() > 1e-4
+            || self.saturation.abs() > 1e-4
+            || self.peak_rolloff != PeakRolloff::Off
+    }
+
+    /// Returns a copy with selected pipeline stages reset to neutral (for Hold-to-Bypass preview).
+    pub fn bypassed(&self, pre: bool, lut: bool, post: bool) -> Self {
+        let mut g = self.clone();
+        if pre {
+            g.wb_temp = 0.0;
+            g.wb_tint = 0.0;
+            g.exposure_ev = 0.0;
+        }
+        if lut {
+            g.lut_path = None;
+            g.lut_strength = 0.0;
+        }
+        if post {
+            g.contrast = 0.0;
+            g.highlights = 0.0;
+            g.shadows = 0.0;
+            g.blacks = 0.0;
+            g.vibrance = 0.0;
+            g.saturation = 0.0;
+            g.peak_rolloff = PeakRolloff::Off;
+        }
+        g
+    }
+
     /// Returns true if no pixel-modifying adjustments or LUTs are active on an HDR PQ source,
     /// enabling the zero-copy `NVEncC64.exe --avhw` VRAM fast path when untrimmed.
     pub fn is_identity_for(&self, detected: ResolvedColorProfile) -> bool {
@@ -163,18 +212,9 @@ impl GradeParams {
         if resolved != ResolvedColorProfile::HdrPqBt2020 {
             return false;
         }
-        let has_active_lut = self.lut_path.is_some() && self.lut_strength > 1e-5;
-        !has_active_lut
-            && self.wb_temp.abs() < 1e-4
-            && self.wb_tint.abs() < 1e-4
-            && self.exposure_ev.abs() < 1e-4
-            && self.contrast.abs() < 1e-4
-            && self.highlights.abs() < 1e-4
-            && self.shadows.abs() < 1e-4
-            && self.blacks.abs() < 1e-4
-            && self.vibrance.abs() < 1e-4
-            && self.saturation.abs() < 1e-4
-            && self.peak_rolloff == PeakRolloff::Off
+        !self.has_active_lut()
+            && !self.has_pre_lut_adjustments()
+            && !self.has_post_lut_adjustments()
     }
 
     /// Returns true if any grading parameter differs from default.
@@ -225,5 +265,22 @@ impl ClipEditState {
             .trim_out_sec
             .is_some_and(|t| duration_sec > 0.0 && (duration_sec - t) > 0.005);
         in_trimmed || out_trimmed
+    }
+
+    /// Computes the deterministic state hash covering grade parameters and active trim bounds.
+    pub fn measurement_hash(&self, duration_sec: f64, detected: ResolvedColorProfile) -> u64 {
+        let has_trim = self.has_trim(duration_sec);
+        let trim_in_ms = has_trim
+            .then(|| (self.trim_in_sec.unwrap_or(0.0).max(0.0) * 1000.0).round() as u64);
+        let trim_out_ms = has_trim.then(|| {
+            (self
+                .trim_out_sec
+                .unwrap_or(duration_sec)
+                .min(duration_sec.max(0.001))
+                * 1000.0)
+                .round() as u64
+        });
+        self.grade
+            .compute_state_hash(detected, trim_in_ms, trim_out_ms)
     }
 }
