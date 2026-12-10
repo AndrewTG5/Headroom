@@ -173,7 +173,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w
             == [
                 "--master-display",
-                "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)"
+                "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(40000000,1)"
             ]));
         assert!(args.windows(2).any(|w| w == ["--max-cll", "942,187"]));
         assert!(args.windows(2).any(|w| w == ["--colorrange", "limited"]));
@@ -229,7 +229,7 @@ mod tests {
                 ("creation_time".into(), "2026-12-06T09:00:00Z".into()),
                 ("encoder".into(), "Lavf".into()), // should be filtered
             ],
-            mastering_display: MasteringDisplayPreset::Rec2020D65_4000_0005,
+            mastering_display: MasteringDisplayPreset::Rec2020D65_3300_0001,
             hdr10_cll: Hdr10Measurement {
                 max_cll: 1450,
                 max_fall: 310,

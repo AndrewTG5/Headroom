@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use headroom_core::{
     ClipEditState, CubeLut, DEFAULT_EXPORT_DIR, GradeParams, Hdr10Measurement,
-    MasteringDisplayPreset, PixelLoupeInfo,
+    MasteringDisplayPreset, PixelLoupeInfo, ResolvedColorProfile,
 };
 use headroom_gpu::{GpuGradingEngine, ScopeSnapshot};
 use headroom_media::{
@@ -296,11 +296,11 @@ impl HeadroomState {
         });
     }
 
-    pub fn sync_gpu_lut(&mut self, lut_path: Option<&Path>, gpu: &mut GpuGradingEngine) {
+    pub fn sync_gpu_lut(&mut self, lut_path: Option<&Path>, gpu: &mut GpuGradingEngine) -> bool {
         let Some(p) = lut_path else {
             gpu.set_lut(None);
             self.needs_regrade = true;
-            return;
+            return true;
         };
 
         if let Some((cached_p, cached_lut)) = &self.loaded_lut_cache
@@ -308,7 +308,7 @@ impl HeadroomState {
         {
             gpu.set_lut(Some(cached_lut));
             self.needs_regrade = true;
-            return;
+            return true;
         }
 
         match CubeLut::from_file(p) {
@@ -316,18 +316,36 @@ impl HeadroomState {
                 gpu.set_lut(Some(&lut));
                 self.loaded_lut_cache = Some((p.to_path_buf(), lut));
                 self.needs_regrade = true;
+                true
             }
             Err(e) => {
                 gpu.set_lut(None);
                 self.status_message = Some(format!("Failed to load LUT: {e:#}"));
+                false
             }
         }
     }
 
     pub fn apply_lut_to_active(&mut self, lut_path: Option<PathBuf>, gpu: &mut GpuGradingEngine) {
-        if let Some(idx) = self.active_idx {
-            self.clips[idx].edit.grade.lut_path = lut_path.clone();
-            self.sync_gpu_lut(lut_path.as_deref(), gpu);
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        self.clips[idx].edit.grade.lut_path = lut_path.clone();
+        let loaded_ok = self.sync_gpu_lut(lut_path.as_deref(), gpu);
+        if loaded_ok
+            && let Some(path) = lut_path.as_deref()
+            && let Some((profile, count)) =
+                propagate_lut_to_matching_clog_clips(&mut self.clips, idx, path)
+            && count > 0
+        {
+            let lut_name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.status_message = Some(format!(
+                "Applied {lut_name} to {count} additional {} clip(s)",
+                profile.label()
+            ));
         }
     }
 
@@ -588,6 +606,41 @@ impl HeadroomState {
     }
 }
 
+/// Propagates `lut_path` from `active_idx` to all other clips whose resolved profile matches
+/// `active_idx`'s C-Log 3 gamut and do not already have a LUT loaded.
+fn propagate_lut_to_matching_clog_clips(
+    clips: &mut [ClipEntry],
+    active_idx: usize,
+    lut_path: &Path,
+) -> Option<(ResolvedColorProfile, usize)> {
+    let active = clips.get(active_idx)?;
+    let active_profile = active
+        .edit
+        .grade
+        .input_profile
+        .resolve(active.info.detected_profile);
+    if !active_profile.is_clog3() {
+        return None;
+    }
+
+    let mut count = 0usize;
+    for (i, clip) in clips.iter_mut().enumerate() {
+        if i == active_idx {
+            continue;
+        }
+        let resolved = clip
+            .edit
+            .grade
+            .input_profile
+            .resolve(clip.info.detected_profile);
+        if resolved == active_profile && clip.edit.grade.lut_path.is_none() {
+            clip.edit.grade.lut_path = Some(lut_path.to_path_buf());
+            count += 1;
+        }
+    }
+    Some((active_profile, count))
+}
+
 fn apply_export_progress_event(
     clips: &mut [ClipEntry],
     export_banner: &mut ActiveExportBanner,
@@ -703,7 +756,7 @@ fn is_cube_extension(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use headroom_core::ResolvedColorProfile;
+    use headroom_core::InputColorProfile;
 
     fn dummy_clip(name: &str) -> ClipEntry {
         ClipEntry {
@@ -731,7 +784,7 @@ mod tests {
     fn legacy_settings_with_fast_sampled_maxcll_deserializes() {
         let json = r#"{
             "export_dir": "D:\\Exports",
-            "mastering_display": "Rec2020D65_1000_0005",
+            "mastering_display": "Rec2020D65_4000_0001",
             "fast_sampled_maxcll": true
         }"#;
         let loaded: AppSettings = serde_json::from_str(json).expect("legacy settings parse");
@@ -861,5 +914,96 @@ mod tests {
         }
         assert_eq!(clips[0].export_state, ClipExportState::Done(out_a));
         assert_eq!(clips[1].export_state, ClipExportState::Idle);
+    }
+
+    fn dummy_clip_with_profile(name: &str, profile: ResolvedColorProfile) -> ClipEntry {
+        let mut clip = dummy_clip(name);
+        clip.info.detected_profile = profile;
+        clip
+    }
+
+    #[test]
+    fn propagate_lut_matches_exact_clog3_gamut_and_skips_existing_luts() {
+        let lut_a = PathBuf::from("/luts/clog3_cinema.cube");
+        let existing_lut = PathBuf::from("/luts/custom.cube");
+
+        let mut clips = vec![
+            // 0: active C-Log 3 Cinema Gamut
+            dummy_clip_with_profile("active.mp4", ResolvedColorProfile::CLog3CinemaGamut),
+            // 1: another un-LUT'd C-Log 3 Cinema Gamut with prior WB/exposure edits
+            dummy_clip_with_profile("same_gamut.mp4", ResolvedColorProfile::CLog3CinemaGamut),
+            // 2: HDR PQ detected, overridden to C-Log 3 Cinema Gamut -> should match!
+            dummy_clip_with_profile("overridden_to_cinema.mp4", ResolvedColorProfile::HdrPqBt2020),
+            // 3: C-Log 3 Cinema Gamut that already has a LUT -> must NOT be overwritten
+            dummy_clip_with_profile("already_lutd.mp4", ResolvedColorProfile::CLog3CinemaGamut),
+            // 4: C-Log 3 BT.2020 -> different gamut, must NOT receive Cinema Gamut LUT
+            dummy_clip_with_profile("bt2020.mp4", ResolvedColorProfile::CLog3Bt2020),
+            // 5: C-Log 3 BT.709 -> different gamut, must NOT receive Cinema Gamut LUT
+            dummy_clip_with_profile("bt709.mp4", ResolvedColorProfile::CLog3Bt709),
+            // 6: HDR PQ -> must NOT receive LUT
+            dummy_clip_with_profile("hdr_pq.mp4", ResolvedColorProfile::HdrPqBt2020),
+        ];
+
+        clips[0].edit.grade.lut_path = Some(lut_a.clone());
+        clips[1].edit.grade.exposure_ev = 0.75;
+        clips[1].edit.grade.lut_strength = 0.85;
+        clips[2].edit.grade.input_profile = InputColorProfile::CLog3CinemaGamut;
+        clips[3].edit.grade.lut_path = Some(existing_lut.clone());
+
+        let result = propagate_lut_to_matching_clog_clips(&mut clips, 0, &lut_a);
+        assert_eq!(result, Some((ResolvedColorProfile::CLog3CinemaGamut, 2)));
+
+        assert_eq!(clips[1].edit.grade.lut_path, Some(lut_a.clone()));
+        assert_eq!(clips[1].edit.grade.exposure_ev, 0.75);
+        assert_eq!(clips[1].edit.grade.lut_strength, 0.85);
+        assert_eq!(clips[2].edit.grade.lut_path, Some(lut_a));
+        assert_eq!(clips[3].edit.grade.lut_path, Some(existing_lut));
+        assert_eq!(clips[4].edit.grade.lut_path, None);
+        assert_eq!(clips[5].edit.grade.lut_path, None);
+        assert_eq!(clips[6].edit.grade.lut_path, None);
+    }
+
+    #[test]
+    fn propagate_lut_does_not_run_when_active_resolves_to_hdr_pq() {
+        let lut = PathBuf::from("/luts/creative.cube");
+        let mut clips = vec![
+            dummy_clip_with_profile("active_overridden.mp4", ResolvedColorProfile::CLog3CinemaGamut),
+            dummy_clip_with_profile("other_cinema.mp4", ResolvedColorProfile::CLog3CinemaGamut),
+            dummy_clip_with_profile("other_pq.mp4", ResolvedColorProfile::HdrPqBt2020),
+        ];
+        // Active clip's detected profile was C-Log 3, but user overrode it to HDR PQ
+        clips[0].edit.grade.input_profile = InputColorProfile::HdrPqBt2020;
+        clips[0].edit.grade.lut_path = Some(lut.clone());
+
+        let result = propagate_lut_to_matching_clog_clips(&mut clips, 0, &lut);
+        assert_eq!(result, None);
+        assert_eq!(clips[1].edit.grade.lut_path, None);
+        assert_eq!(clips[2].edit.grade.lut_path, None);
+    }
+
+    #[test]
+    fn propagate_lut_does_not_overwrite_previously_propagated_clips_on_second_lut() {
+        let lut_v1 = PathBuf::from("/luts/v1.cube");
+        let lut_v2 = PathBuf::from("/luts/v2.cube");
+        let mut clips = vec![
+            dummy_clip_with_profile("clip1.mp4", ResolvedColorProfile::CLog3Bt2020),
+            dummy_clip_with_profile("clip2.mp4", ResolvedColorProfile::CLog3Bt2020),
+        ];
+
+        // First LUT propagates to clip2
+        clips[0].edit.grade.lut_path = Some(lut_v1.clone());
+        assert_eq!(
+            propagate_lut_to_matching_clog_clips(&mut clips, 0, &lut_v1),
+            Some((ResolvedColorProfile::CLog3Bt2020, 1))
+        );
+        assert_eq!(clips[1].edit.grade.lut_path, Some(lut_v1.clone()));
+
+        // Second LUT on clip1 does NOT overwrite clip2 because clip2 already has a LUT loaded
+        clips[0].edit.grade.lut_path = Some(lut_v2.clone());
+        assert_eq!(
+            propagate_lut_to_matching_clog_clips(&mut clips, 0, &lut_v2),
+            Some((ResolvedColorProfile::CLog3Bt2020, 0))
+        );
+        assert_eq!(clips[1].edit.grade.lut_path, Some(lut_v1));
     }
 }
