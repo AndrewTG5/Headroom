@@ -113,9 +113,41 @@ pub fn draw_top_toolbar(
                     }
                 }
 
-                if let Some(msg) = &state.status_message {
+                let comp = state.companion.status();
+                if comp.connected || state.status_message.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(Color32::from_gray(175)));
+                        if comp.connected {
+                            let label = match comp.frame_dims.or(comp.display_dims) {
+                                Some((w, h)) => format!("● HDR Monitor {w}×{h}"),
+                                None => "● HDR Monitor".to_owned(),
+                            };
+                            let mut tip = String::from("Android HDR companion connected");
+                            if let Some(peer) = comp.peer {
+                                tip.push_str(&format!("\nPeer: {peer}"));
+                            }
+                            if let Some((dw, dh)) = comp.display_dims {
+                                tip.push_str(&format!("\nDisplay: {dw}×{dh}"));
+                            }
+                            if let Some((fw, fh)) = comp.frame_dims {
+                                tip.push_str(&format!("\nStream: {fw}×{fh} RGB10A2 PQ"));
+                            }
+                            if let Some(ms) = comp.last_send_ms {
+                                tip.push_str(&format!("\nLast transfer: {ms:.1} ms"));
+                            }
+                            ui.label(
+                                RichText::new(label)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(120, 220, 145)),
+                            )
+                            .on_hover_text(tip);
+                        }
+                        if let Some(msg) = &state.status_message {
+                            if comp.connected {
+                                ui.separator();
+                            }
+                            ui.label(RichText::new(msg).size(12.0).color(Color32::from_gray(175)));
+                        }
                     });
                 }
             });

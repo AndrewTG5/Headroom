@@ -12,6 +12,8 @@ use headroom_media::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::companion::CompanionServer;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub export_dir: PathBuf,
@@ -110,6 +112,8 @@ pub struct HeadroomState {
     pub current_frame_full_range: bool,
     pub has_uploaded_frame: bool,
     pub needs_regrade: bool,
+    pub grade_generation: u64,
+    pub companion: CompanionServer,
 
     pub loaded_lut_cache: Option<(PathBuf, CubeLut)>,
     pub scopes: ScopeSnapshot,
@@ -146,13 +150,15 @@ impl HeadroomState {
             clipboard_grade: None,
             player: InteractivePlayer::with_waker(waker.clone()),
             exporter: BatchExportManager::with_waker(waker.clone()),
-            thumbnails: ThumbnailGenerator::with_waker(2, waker),
+            thumbnails: ThumbnailGenerator::with_waker(2, waker.clone()),
             export_banner: ActiveExportBanner::default(),
             playing: false,
             current_pts_sec: 0.0,
             current_frame_full_range: false,
             has_uploaded_frame: false,
             needs_regrade: false,
+            grade_generation: 0,
+            companion: CompanionServer::start(waker),
             loaded_lut_cache: None,
             scopes: ScopeSnapshot::default(),
             show_loupe: true,
@@ -574,6 +580,7 @@ impl HeadroomState {
                     self.scopes = snap;
                 }
                 frame_or_grade_updated = true;
+                self.grade_generation = self.grade_generation.wrapping_add(1).max(1);
             }
             self.needs_regrade = false;
         }
@@ -603,6 +610,28 @@ impl HeadroomState {
             &mut self.status_message,
             evt,
         );
+    }
+
+    /// Drives the non-blocking GPU -> TCP companion pipeline:
+    /// 1. Completes any finished async `RGB10A2` staging readback and hands it to `CompanionServer`.
+    /// 2. If a client has an unfulfilled `HRDY` credit and `grade_generation` changed, starts a
+    ///    new GPU downscale + PQ pack pass fitted to the client's display resolution.
+    pub fn pump_companion(&mut self, ctx: &egui::Context, gpu: &mut GpuGradingEngine) {
+        if let Some(packed) = gpu.poll_companion_frame(self.companion.take_recycled_buf()) {
+            self.companion.submit_frame(packed);
+        }
+
+        if self.has_uploaded_frame
+            && !gpu.has_pending_companion_readback()
+            && let Some((disp_w, disp_h)) = self.companion.take_frame_request(self.grade_generation)
+            && let Err(e) = gpu.start_companion_pack(disp_w, disp_h, self.grade_generation)
+        {
+            tracing::warn!("Companion pack start failed: {e:#}");
+        }
+
+        if gpu.has_pending_companion_readback() {
+            ctx.request_repaint();
+        }
     }
 }
 

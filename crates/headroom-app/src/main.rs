@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod companion;
 mod hdr_surface;
 mod state;
 mod ui;
@@ -113,6 +114,7 @@ impl HeadroomApp {
 
         // Apply any slider or hold-to-bypass changes immediately on this exact frame!
         self.state.regrade_if_needed(&mut hdr.gpu);
+        self.state.pump_companion(&self.egui_ctx, &mut hdr.gpu);
 
         egui_state.handle_platform_output(&hdr.window, full_output.platform_output);
 

@@ -27,6 +27,11 @@ const PACK_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/pack_p010.wgsl"),
 );
+const COMPANION_PACK_WGSL: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/pack_companion.wgsl"),
+);
 const PRESENT_WGSL: &str = concat!(
     include_str!("shaders/common.wgsl"),
     "\n",
@@ -99,6 +104,37 @@ struct PackParamsGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct CompanionPackParamsGpu {
+    out_w: u32,
+    out_h: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+/// Packed 32-bit `RGB10A2` (BT.2020 ST.2084 PQ) frame ready to stream to the Android companion app.
+#[derive(Debug)]
+pub struct CompanionPackedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+    pub rgba10a2_bytes: Vec<u8>,
+}
+
+/// Computes aspect-ratio-preserving target dimensions that fit `(src_w, src_h)` inside
+/// `(disp_w, disp_h)` without upscaling beyond the source video resolution.
+pub fn compute_companion_fit_dims(src_w: u32, src_h: u32, disp_w: u32, disp_h: u32) -> (u32, u32) {
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let dw = disp_w.max(1) as f64;
+    let dh = disp_h.max(1) as f64;
+    let scale = (dw / sw).min(dh / sh).min(1.0);
+    let out_w = ((sw * scale).round() as u32).clamp(1, disp_w.max(1));
+    let out_h = ((sh * scale).round() as u32).clamp(1, disp_h.max(1));
+    (out_w, out_h)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ProbeParamsGpu {
     x: u32,
     y: u32,
@@ -163,6 +199,36 @@ impl Drop for P010ReadbackTicket {
     }
 }
 
+struct PendingCompanionReadback {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    byte_len: usize,
+    generation: u64,
+    rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    unmapped: bool,
+}
+
+impl Drop for PendingCompanionReadback {
+    fn drop(&mut self) {
+        if !self.unmapped {
+            self.buffer.unmap();
+            self.unmapped = true;
+        }
+    }
+}
+
+struct CompanionReadbackCache {
+    out_w: u32,
+    out_h: u32,
+    byte_len: usize,
+    gpu_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    cached_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    pending: Option<PendingCompanionReadback>,
+}
+
 struct CachedFrameTextures {
     width: u32,
     height: u32,
@@ -216,6 +282,11 @@ pub struct GpuGradingEngine {
     pack_pipeline: wgpu::ComputePipeline,
     pack_uniform_buf: wgpu::Buffer,
 
+    companion_bgl: wgpu::BindGroupLayout,
+    companion_pipeline: wgpu::ComputePipeline,
+    companion_uniform_buf: wgpu::Buffer,
+    companion_cache: Option<CompanionReadbackCache>,
+
     probe_bgl: wgpu::BindGroupLayout,
     probe_pipeline: wgpu::ComputePipeline,
     probe_uniform_buf: wgpu::Buffer,
@@ -250,6 +321,7 @@ impl GpuGradingEngine {
         let hist_shader = create_shader(&device, "histogram.wgsl", HIST_WGSL);
         let reduce_shader = create_shader(&device, "maxcll_reduce.wgsl", REDUCE_WGSL);
         let pack_shader = create_shader(&device, "pack_p010.wgsl", PACK_WGSL);
+        let companion_shader = create_shader(&device, "pack_companion.wgsl", COMPANION_PACK_WGSL);
         let probe_shader = create_shader(&device, "probe_pixel.wgsl", PROBE_WGSL);
 
         // --- Grade Pipeline ---
@@ -337,6 +409,31 @@ impl GpuGradingEngine {
         let pack_pipeline =
             create_compute_pipeline(&device, "pack_pipeline", &pack_shader, "main", &pack_bgl);
         let pack_uniform_buf = create_uniform_buffer::<PackParamsGpu>(&device, "pack_uniform_buf");
+
+        // --- Companion RGB10A2 PQ Pack Pipeline ---
+        let companion_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("companion_bgl"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::COMPUTE),
+                float_tex_bgl_entry(1, wgpu::ShaderStages::COMPUTE, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                storage_bgl_entry(3, false),
+            ],
+        });
+        let companion_pipeline = create_compute_pipeline(
+            &device,
+            "companion_pipeline",
+            &companion_shader,
+            "main",
+            &companion_bgl,
+        );
+        let companion_uniform_buf =
+            create_uniform_buffer::<CompanionPackParamsGpu>(&device, "companion_uniform_buf");
 
         // --- 1-Pixel Cursor Loupe Probe Pipeline ---
         let probe_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -440,6 +537,10 @@ impl GpuGradingEngine {
             pack_bgl,
             pack_pipeline,
             pack_uniform_buf,
+            companion_bgl,
+            companion_pipeline,
+            companion_uniform_buf,
+            companion_cache: None,
             probe_bgl,
             probe_pipeline,
             probe_uniform_buf,
@@ -1184,6 +1285,192 @@ impl GpuGradingEngine {
 
     pub fn current_frame_dimensions(&self) -> Option<(u32, u32)> {
         self.frame_cache.as_ref().map(|c| (c.width, c.height))
+    }
+
+    /// Returns `true` if an asynchronous companion `RGB10A2` staging readback is currently in flight.
+    pub fn has_pending_companion_readback(&self) -> bool {
+        self.companion_cache
+            .as_ref()
+            .is_some_and(|c| c.pending.is_some())
+    }
+
+    /// Starts a non-blocking GPU downscale + ST.2084 PQ `RGB10A2` pack and async staging readback
+    /// fitted to the companion device's `(disp_w, disp_h)` physical display resolution.
+    /// Returns `Ok(false)` if no graded frame is loaded or a readback is already in flight.
+    pub fn start_companion_pack(
+        &mut self,
+        disp_w: u32,
+        disp_h: u32,
+        generation: u64,
+    ) -> anyhow::Result<bool> {
+        if self.has_pending_companion_readback() {
+            return Ok(false);
+        }
+        let Some(frame_cache) = &self.frame_cache else {
+            return Ok(false);
+        };
+
+        let (out_w, out_h) =
+            compute_companion_fit_dims(frame_cache.width, frame_cache.height, disp_w, disp_h);
+        let byte_len = (out_w as usize) * (out_h as usize) * 4;
+        let graded_view = frame_cache.graded_view.clone();
+
+        let needs_alloc = self
+            .companion_cache
+            .as_ref()
+            .is_none_or(|c| c.out_w != out_w || c.out_h != out_h);
+
+        if needs_alloc {
+            let gpu_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("companion_gpu_buf"),
+                size: byte_len as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("companion_staging_buf"),
+                size: byte_len as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = create_bind_group(
+                &self.device,
+                "companion_pack_bg",
+                &self.companion_bgl,
+                &[
+                    self.companion_uniform_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&graded_view),
+                    wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    gpu_buf.as_entire_binding(),
+                ],
+            );
+            self.companion_cache = Some(CompanionReadbackCache {
+                out_w,
+                out_h,
+                byte_len,
+                gpu_buf,
+                staging_buf,
+                cached_view: graded_view,
+                bind_group,
+                pending: None,
+            });
+        } else if let Some(cache) = &mut self.companion_cache
+            && cache.cached_view != graded_view
+        {
+            cache.bind_group = create_bind_group(
+                &self.device,
+                "companion_pack_bg",
+                &self.companion_bgl,
+                &[
+                    self.companion_uniform_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&graded_view),
+                    wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    cache.gpu_buf.as_entire_binding(),
+                ],
+            );
+            cache.cached_view = graded_view;
+        }
+
+        let cache = self.companion_cache.as_mut().unwrap();
+        let params = CompanionPackParamsGpu {
+            out_w,
+            out_h,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.queue
+            .write_buffer(&self.companion_uniform_buf, 0, bytemuck::bytes_of(&params));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("companion_pack_encoder"),
+            });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pack_companion_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.companion_pipeline);
+            cpass.set_bind_group(0, &cache.bind_group, &[]);
+            cpass.dispatch_workgroups(out_w.div_ceil(16), out_h.div_ceil(16), 1);
+        }
+        encoder.copy_buffer_to_buffer(&cache.gpu_buf, 0, &cache.staging_buf, 0, cache.byte_len as u64);
+        self.queue.submit([encoder.finish()]);
+
+        let buffer = cache.staging_buf.clone();
+        let (tx, rx) = mpsc::channel();
+        buffer
+            .slice(0..cache.byte_len as u64)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        cache.pending = Some(PendingCompanionReadback {
+            buffer,
+            width: out_w,
+            height: out_h,
+            byte_len: cache.byte_len,
+            generation,
+            rx,
+            unmapped: false,
+        });
+        Ok(true)
+    }
+
+    /// Non-blocking poll for an in-flight companion `RGB10A2` readback.
+    /// Copies the mapped bytes into `recycle_buf` (if provided) to avoid per-frame heap churn.
+    pub fn poll_companion_frame(&mut self, recycle_buf: Option<Vec<u8>>) -> Option<CompanionPackedFrame> {
+        let cache = self.companion_cache.as_mut()?;
+        cache.pending.as_ref()?;
+
+        let _ = self.device.poll(wgpu::PollType::Poll);
+
+        let ready = match cache.pending.as_ref()?.rx.try_recv() {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!("Companion staging buffer map failed: {e}");
+                cache.pending = None;
+                return None;
+            }
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                cache.pending = None;
+                return None;
+            }
+        };
+
+        if !ready {
+            return None;
+        }
+
+        let mut pending = cache.pending.take()?;
+        let mut out_bytes = recycle_buf.unwrap_or_default();
+        out_bytes.resize(pending.byte_len, 0);
+
+        let slice = pending.buffer.slice(0..pending.byte_len as u64);
+        let copy_ok = match slice.get_mapped_range() {
+            Ok(view) => {
+                out_bytes.copy_from_slice(&view[..pending.byte_len]);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("Companion mapped range error: {e}");
+                false
+            }
+        };
+        pending.buffer.unmap();
+        pending.unmapped = true;
+
+        if !copy_ok {
+            return None;
+        }
+
+        Some(CompanionPackedFrame {
+            width: pending.width,
+            height: pending.height,
+            generation: pending.generation,
+            rgba10a2_bytes: out_bytes,
+        })
     }
 }
 

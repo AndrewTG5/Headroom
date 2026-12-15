@@ -484,4 +484,78 @@ mod tests {
             "Expected accumulated MaxFALL ~900, got {max_fall}"
         );
     }
+
+    #[test]
+    fn companion_fit_dims_preserves_aspect_without_upscaling() {
+        // 4K 16:9 on Pixel 10 Pro XL landscape (2992x1344) -> 2389x1344
+        assert_eq!(compute_companion_fit_dims(3840, 2160, 2992, 1344), (2389, 1344));
+        // 4K 16:9 on Pixel 10 Pro XL portrait (1344x2992) -> 1344x756
+        assert_eq!(compute_companion_fit_dims(3840, 2160, 1344, 2992), (1344, 756));
+        // 4K vertical 9:16 on portrait (1344x2992) -> 1344x2389
+        assert_eq!(compute_companion_fit_dims(2160, 3840, 1344, 2992), (1344, 2389));
+        // 1080p clip on 2992x1344 display -> never upscale past 1920x1080
+        assert_eq!(compute_companion_fit_dims(1920, 1080, 2992, 1344), (1920, 1080));
+    }
+
+    #[test]
+    fn gpu_companion_rgb10a2_pq_pack_roundtrip() {
+        let mut engine = pollster::block_on(create_headless_engine()).expect("headless gpu");
+
+        let pq_1000 = nits_to_pq(1000.0);
+        let pq_203 = nits_to_pq(203.0);
+        let frame = make_neutral_yuv422p10_frame(64, 64, pq_1000, pq_203);
+        engine.upload_frame(&frame);
+
+        let params = GradeParams::default();
+        let mut enc = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        engine
+            .encode_grade_pass(&mut enc, &params, ResolvedColorProfile::HdrPqBt2020, false)
+            .unwrap();
+        engine.queue.submit([enc.finish()]);
+
+        // Downscale 64x64 -> 32x32 in RGB10A2 PQ
+        let started = engine.start_companion_pack(32, 32, 42).unwrap();
+        assert!(started);
+        assert!(engine.has_pending_companion_readback());
+
+        // Wait for GPU completion then poll non-blocking
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let packed = engine
+            .poll_companion_frame(None)
+            .expect("companion frame ready");
+        assert!(!engine.has_pending_companion_readback());
+        assert_eq!(packed.width, 32);
+        assert_eq!(packed.height, 32);
+        assert_eq!(packed.generation, 42);
+        assert_eq!(packed.rgba10a2_bytes.len(), 32 * 32 * 4);
+
+        let words: &[u32] = bytemuck::cast_slice(&packed.rgba10a2_bytes);
+        let top_word = words[4 * 32 + 16];
+        let bot_word = words[28 * 32 + 16];
+
+        let unpack = |w: u32| -> (f32, f32, f32, u32) {
+            let r = (w & 0x3FF) as f32 / 1023.0;
+            let g = ((w >> 10) & 0x3FF) as f32 / 1023.0;
+            let b = ((w >> 20) & 0x3FF) as f32 / 1023.0;
+            let a = (w >> 30) & 0x3;
+            (pq_to_nits(r), pq_to_nits(g), pq_to_nits(b), a)
+        };
+
+        let (tr, tg, tb, ta) = unpack(top_word);
+        assert_eq!(ta, 3);
+        assert!((tr - 1000.0).abs() < 8.0, "top R={tr}");
+        assert!((tg - 1000.0).abs() < 8.0, "top G={tg}");
+        assert!((tb - 1000.0).abs() < 8.0, "top B={tb}");
+
+        let (br, bg, bb, ba) = unpack(bot_word);
+        assert_eq!(ba, 3);
+        assert!((br - 203.0).abs() < 4.0, "bot R={br}");
+        assert!((bg - 203.0).abs() < 4.0, "bot G={bg}");
+        assert!((bb - 203.0).abs() < 4.0, "bot B={bb}");
+    }
 }
