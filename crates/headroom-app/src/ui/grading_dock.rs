@@ -2,7 +2,7 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText};
 use headroom_core::{InputColorProfile, MasteringDisplayPreset, PeakRolloff};
 use headroom_gpu::GpuGradingEngine;
 
-use crate::state::HeadroomState;
+use crate::state::{ClipExportState, HeadroomState};
 use crate::ui::histogram::draw_pq_histogram;
 use crate::ui::widgets::{SliderGradient, gradient_grade_slider, section_header_with_bypass};
 
@@ -81,13 +81,13 @@ pub fn draw_right_grading_dock(
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !state.export_banner.running,
-                                    egui::Button::new("Measure Now").small(),
-                                )
-                                .clicked()
-                            {
+                            let mut btn = ui.add(egui::Button::new("Measure Now").small());
+                            if state.export_banner.running {
+                                btn = btn.on_hover_text(
+                                    "Measure clip MaxCLL/MaxFALL (runs next after active export)",
+                                );
+                            }
+                            if btn.clicked() {
                                 state.enqueue_measure_active();
                             }
                         });
@@ -387,52 +387,120 @@ pub fn draw_right_grading_dock(
                     });
 
                 ui.add_space(6.0);
+                state.sync_exported_states();
+
+                let active_is_queued_or_running = matches!(
+                    state.clips[active_idx].export_state,
+                    ClipExportState::Queued { .. } | ClipExportState::InProgress { .. }
+                );
+                let (primary_label, primary_tip) = if active_is_queued_or_running {
+                    (
+                        "Re-queue Clip",
+                        "Cancel this clip's current/queued export and add a fresh export to the back of the queue",
+                    )
+                } else if state.export_banner.running {
+                    (
+                        "Add to Queue",
+                        "Add current clip to the back of the export queue",
+                    )
+                } else {
+                    (
+                        "Export Current Clip",
+                        "Export current clip with current grade and trim",
+                    )
+                };
+
+                let selected = state.selected_indices();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(primary_label).strong())
+                                .fill(Color32::from_rgb(48, 105, 185)),
+                        )
+                        .on_hover_text(primary_tip)
+                        .clicked()
+                    {
+                        state.enqueue_export_indices(vec![active_idx]);
+                    }
+
+                    if state.clips.len() > 1 {
+                        if selected.len() > 1 {
+                            let batch_label = if state.export_banner.running {
+                                format!("Queue Selected ({})", selected.len())
+                            } else {
+                                format!("Export Selected ({})", selected.len())
+                            };
+                            if ui.button(batch_label).clicked() {
+                                state.enqueue_export_indices(selected);
+                            }
+                        } else {
+                            let unexported = state.unexported_indices();
+                            let batch_label = if state.export_banner.running {
+                                format!("Queue Unexported ({})", unexported.len())
+                            } else {
+                                format!("Export Unexported ({})", unexported.len())
+                            };
+                            if ui
+                                .add_enabled(!unexported.is_empty(), egui::Button::new(batch_label))
+                                .on_hover_text(
+                                    "Queue all clips that are not Exported, Queued, or In Progress",
+                                )
+                                .clicked()
+                            {
+                                state.enqueue_export_indices(unexported);
+                            }
+                        }
+                    }
+                });
 
                 if state.export_banner.running {
+                    ui.add_space(6.0);
                     let b = &state.export_banner;
-                    ui.label(
-                        RichText::new(format!(
-                            "[{}/{}] {} — {}",
-                            b.queue_index + 1,
-                            b.queue_total.max(1),
-                            b.clip_name,
-                            b.phase
-                        ))
-                        .size(11.5),
-                    );
+                    ui.horizontal(|ui| {
+                        let title = if b.clip_name.is_empty() {
+                            "Starting export...".to_owned()
+                        } else {
+                            format!("{} — {}", b.clip_name, b.phase)
+                        };
+                        ui.add(egui::Label::new(RichText::new(title).size(11.5)).truncate());
+                        let queue_badge = match (b.pending_exports, b.pending_measures) {
+                            (0, 0) => None,
+                            (e, 0) => Some(format!("{e} queued")),
+                            (0, _) => Some("measure queued".to_owned()),
+                            (e, _) => Some(format!("{e} queued · +measure")),
+                        };
+                        if let Some(badge) = queue_badge {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    Frame::NONE
+                                        .fill(Color32::from_rgb(38, 44, 56))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(235, 195, 100)),
+                                            );
+                                        });
+                                },
+                            );
+                        }
+                    });
                     let bar_text = if b.fps > 0.1 {
                         format!("{:>3.0}% ({:.1} fps)", b.fraction * 100.0, b.fps)
                     } else {
                         format!("{:>3.0}%", b.fraction * 100.0)
                     };
                     ui.add(egui::ProgressBar::new(b.fraction).text(bar_text));
-                    if ui.button("Cancel Export").clicked() {
-                        state.exporter.cancel_active();
-                    }
-                } else {
-                    let selected = state.selected_indices();
+                    let has_pending = b.pending_exports + b.pending_measures > 0;
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Export Current Clip").strong())
-                                    .fill(Color32::from_rgb(48, 105, 185)),
-                            )
-                            .clicked()
-                        {
-                            state.enqueue_export_indices(vec![active_idx]);
+                        if ui.button("Cancel Current").clicked() {
+                            state.cancel_current_export();
                         }
-
-                        let batch_indices = if selected.len() > 1 {
-                            selected
-                        } else {
-                            (0..state.clips.len()).collect()
-                        };
-                        if state.clips.len() > 1
-                            && ui
-                                .button(format!("Batch Export ({})", batch_indices.len()))
-                                .clicked()
-                        {
-                            state.enqueue_export_indices(batch_indices);
+                        if has_pending && ui.button("Cancel All").clicked() {
+                            state.cancel_all_exports();
                         }
                     });
                 }

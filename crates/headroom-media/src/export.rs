@@ -4,9 +4,9 @@ use std::fs::{File, FileTimes};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -21,7 +21,42 @@ use crate::audio::extract_trimmed_wav;
 use crate::decoder::HardwareVideoDecoder;
 use crate::probe::MediaClipInfo;
 
-/// Single item submitted to the sequential Batch Export Queue (or standalone MaxCLL measurement).
+/// Monotonic identifier assigned to each queued export or measurement job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExportJobId(pub u64);
+
+/// Live status of a specific source clip inside the export queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipQueueStatus {
+    InProgress {
+        job_id: ExportJobId,
+    },
+    /// `position` is 1-based among pending non-measure export jobs.
+    Queued {
+        job_id: ExportJobId,
+        position: usize,
+    },
+}
+
+/// Snapshot of active and pending job counts in the export queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueCounts {
+    pub has_active: bool,
+    pub pending_exports: usize,
+    pub pending_measures: usize,
+}
+
+impl QueueCounts {
+    pub fn is_idle(self) -> bool {
+        !self.has_active && self.pending_exports == 0 && self.pending_measures == 0
+    }
+
+    pub fn pending_total(self) -> usize {
+        self.pending_exports + self.pending_measures
+    }
+}
+
+/// Single item submitted to the sequential Export Queue (or standalone MaxCLL measurement).
 #[derive(Debug, Clone)]
 pub struct ExportTask {
     pub clip: MediaClipInfo,
@@ -30,44 +65,223 @@ pub struct ExportTask {
     pub mastering_display: MasteringDisplayPreset,
     /// When `true`, only measures `MaxCLL`/`MaxFALL` and skips `NVEncC64.exe` encoding.
     pub measure_only: bool,
+    /// Hash of grade, trim, mastering display, and export directory captured at enqueue time.
+    pub export_signature: u64,
 }
 
 #[derive(Debug, Clone)]
 pub enum ExportProgressEvent {
     Started {
+        job_id: ExportJobId,
         clip_path: PathBuf,
-        queue_index: usize,
-        queue_total: usize,
         phase: Cow<'static, str>,
         measure_only: bool,
     },
     Progress {
+        job_id: ExportJobId,
         clip_path: PathBuf,
-        queue_index: usize,
-        queue_total: usize,
         phase: Cow<'static, str>,
         fraction: f32,
         fps: f32,
     },
     Measured {
+        job_id: ExportJobId,
         clip_path: PathBuf,
         measurement: Hdr10Measurement,
     },
     ClipFinished {
+        job_id: ExportJobId,
         clip_path: PathBuf,
         output_path: PathBuf,
         measurement: Hdr10Measurement,
+        export_signature: u64,
     },
-    ClipFailed {
+    JobCancelled {
+        job_id: ExportJobId,
         clip_path: PathBuf,
+        measure_only: bool,
+    },
+    JobFailed {
+        job_id: ExportJobId,
+        clip_path: PathBuf,
+        measure_only: bool,
         error: String,
     },
-    BatchIdle,
+    QueueIdle,
 }
 
-enum WorkerMsg {
-    EnqueueBatch(Vec<ExportTask>),
-    Shutdown,
+#[derive(Debug, Clone)]
+struct QueuedJob {
+    id: ExportJobId,
+    task: ExportTask,
+}
+
+#[derive(Debug)]
+struct ActiveJob {
+    id: ExportJobId,
+    clip_path: PathBuf,
+    measure_only: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct QueueShared {
+    next_id: u64,
+    active: Option<ActiveJob>,
+    pending: VecDeque<QueuedJob>,
+    shutdown: bool,
+}
+
+impl Default for QueueShared {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            active: None,
+            pending: VecDeque::new(),
+            shutdown: false,
+        }
+    }
+}
+
+impl QueueShared {
+    fn alloc_id(&mut self) -> ExportJobId {
+        let id = ExportJobId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Appends export jobs to the back of the queue.
+    ///
+    /// Re-queuing a clip that is already pending or active cancels the prior job for that clip
+    /// and places the fresh snapshot at the back of the queue.
+    fn enqueue_exports(&mut self, tasks: Vec<ExportTask>) -> Vec<ExportJobId> {
+        let mut ids = Vec::with_capacity(tasks.len());
+        for mut task in tasks {
+            task.measure_only = false;
+            let clip_path = &task.clip.path;
+            self.pending
+                .retain(|j| j.task.measure_only || &j.task.clip.path != clip_path);
+            if let Some(active) = &self.active
+                && !active.measure_only
+                && &active.clip_path == clip_path
+            {
+                active.cancel.store(true, Ordering::SeqCst);
+            }
+            let id = self.alloc_id();
+            self.pending.push_back(QueuedJob { id, task });
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// Inserts a `measure_only` job ahead of any pending exports (FIFO among pending measures).
+    fn enqueue_measure(&mut self, mut task: ExportTask) -> ExportJobId {
+        task.measure_only = true;
+        let clip_path = &task.clip.path;
+        self.pending
+            .retain(|j| !j.task.measure_only || &j.task.clip.path != clip_path);
+        if let Some(active) = &self.active
+            && active.measure_only
+            && &active.clip_path == clip_path
+        {
+            active.cancel.store(true, Ordering::SeqCst);
+        }
+        let id = self.alloc_id();
+        let insert_idx = self
+            .pending
+            .iter()
+            .take_while(|j| j.task.measure_only)
+            .count();
+        self.pending.insert(insert_idx, QueuedJob { id, task });
+        id
+    }
+
+    fn cancel_current(&mut self) -> Option<ExportJobId> {
+        let active = self.active.as_ref()?;
+        active.cancel.store(true, Ordering::SeqCst);
+        Some(active.id)
+    }
+
+    fn cancel_all(&mut self) -> Vec<(ExportJobId, PathBuf, bool)> {
+        if let Some(active) = &self.active {
+            active.cancel.store(true, Ordering::SeqCst);
+        }
+        self.pending
+            .drain(..)
+            .map(|j| (j.id, j.task.clip.path, j.task.measure_only))
+            .collect()
+    }
+
+    fn cancel_clip(&mut self, clip_path: &Path) -> Option<ExportJobId> {
+        if let Some(pos) = self
+            .pending
+            .iter()
+            .position(|j| !j.task.measure_only && j.task.clip.path == clip_path)
+            && let Some(removed) = self.pending.remove(pos)
+        {
+            return Some(removed.id);
+        }
+        if let Some(active) = &self.active
+            && !active.measure_only
+            && active.clip_path == clip_path
+        {
+            active.cancel.store(true, Ordering::SeqCst);
+            return Some(active.id);
+        }
+        None
+    }
+
+    fn pop_next_active(&mut self) -> Option<(QueuedJob, Arc<AtomicBool>)> {
+        let job = self.pending.pop_front()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active = Some(ActiveJob {
+            id: job.id,
+            clip_path: job.task.clip.path.clone(),
+            measure_only: job.task.measure_only,
+            cancel: Arc::clone(&cancel),
+        });
+        Some((job, cancel))
+    }
+
+    fn counts(&self) -> QueueCounts {
+        let mut pending_exports = 0usize;
+        let mut pending_measures = 0usize;
+        for j in &self.pending {
+            if j.task.measure_only {
+                pending_measures += 1;
+            } else {
+                pending_exports += 1;
+            }
+        }
+        QueueCounts {
+            has_active: self.active.is_some(),
+            pending_exports,
+            pending_measures,
+        }
+    }
+
+    fn clip_queue_status(&self, clip_path: &Path) -> Option<ClipQueueStatus> {
+        if let Some(active) = &self.active
+            && !active.measure_only
+            && active.clip_path == clip_path
+        {
+            return Some(ClipQueueStatus::InProgress { job_id: active.id });
+        }
+        let mut export_pos = 0usize;
+        for j in &self.pending {
+            if j.task.measure_only {
+                continue;
+            }
+            export_pos += 1;
+            if j.task.clip.path == clip_path {
+                return Some(ClipQueueStatus::Queued {
+                    job_id: j.id,
+                    position: export_pos,
+                });
+            }
+        }
+        None
+    }
 }
 
 struct EventEmitter {
@@ -171,9 +385,8 @@ fn spawn_decode_ahead(
 
 /// Sequential background worker executing `MaxCLL`/`MaxFALL` GPU scans and `NVEncC64.exe` encodes.
 pub struct BatchExportManager {
-    tx: Sender<WorkerMsg>,
+    shared: Arc<(Mutex<QueueShared>, Condvar)>,
     rx: Receiver<ExportProgressEvent>,
-    cancel_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -183,35 +396,74 @@ impl BatchExportManager {
     }
 
     pub fn with_waker(waker: Option<Waker>) -> Self {
-        let (tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::new((Mutex::new(QueueShared::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
         let (evt_tx, rx) = mpsc::channel();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel_flag);
         let emitter = EventEmitter { tx: evt_tx, waker };
 
         let worker = thread::Builder::new()
             .name("headroom-export-queue".into())
-            .spawn(move || export_worker_loop(cmd_rx, emitter, cancel_worker))
+            .spawn(move || export_worker_loop(worker_shared, emitter))
             .expect("spawn export queue worker");
 
         Self {
-            tx,
+            shared,
             rx,
-            cancel_flag,
             worker: Some(worker),
         }
     }
 
-    pub fn submit_batch(&self, tasks: Vec<ExportTask>) {
+    pub fn enqueue_exports(&self, tasks: Vec<ExportTask>) -> Vec<ExportJobId> {
         if tasks.is_empty() {
-            return;
+            return Vec::new();
         }
-        self.cancel_flag.store(false, Ordering::SeqCst);
-        let _ = self.tx.send(WorkerMsg::EnqueueBatch(tasks));
+        let (lock, cvar) = &*self.shared;
+        let ids = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enqueue_exports(tasks)
+        };
+        cvar.notify_one();
+        ids
     }
 
-    pub fn cancel_active(&self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
+    pub fn enqueue_measure(&self, task: ExportTask) -> ExportJobId {
+        let (lock, cvar) = &*self.shared;
+        let id = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enqueue_measure(task)
+        };
+        cvar.notify_one();
+        id
+    }
+
+    pub fn cancel_current(&self) -> Option<ExportJobId> {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_current()
+    }
+
+    pub fn cancel_all(&self) -> Vec<(ExportJobId, PathBuf, bool)> {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_all()
+    }
+
+    pub fn cancel_clip(&self, clip_path: &Path) -> Option<ExportJobId> {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_clip(clip_path)
+    }
+
+    pub fn queue_counts(&self) -> QueueCounts {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.counts()
+    }
+
+    pub fn clip_queue_status(&self, clip_path: &Path) -> Option<ClipQueueStatus> {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clip_queue_status(clip_path)
     }
 
     pub fn drain_events(&self) -> Vec<ExportProgressEvent> {
@@ -231,70 +483,115 @@ impl Default for BatchExportManager {
 
 impl Drop for BatchExportManager {
     fn drop(&mut self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            guard.cancel_all();
+        }
+        cvar.notify_all();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
     }
 }
 
-fn export_worker_loop(
-    cmd_rx: Receiver<WorkerMsg>,
-    emitter: EventEmitter,
-    cancel_flag: Arc<AtomicBool>,
+enum TaskOutcome {
+    Completed,
+    Cancelled,
+}
+
+fn finish_active_and_maybe_emit_idle(
+    shared: &Arc<(Mutex<QueueShared>, Condvar)>,
+    emitter: &EventEmitter,
 ) {
+    let (lock, _) = &**shared;
+    let is_idle = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active = None;
+        guard.pending.is_empty()
+    };
+    if is_idle {
+        emitter.send(ExportProgressEvent::QueueIdle);
+    }
+}
+
+fn export_worker_loop(shared: Arc<(Mutex<QueueShared>, Condvar)>, emitter: EventEmitter) {
     let mut gpu_engine: Option<GpuGradingEngine> = None;
 
-    while let Ok(msg) = cmd_rx.recv() {
-        match msg {
-            WorkerMsg::Shutdown => return,
-            WorkerMsg::EnqueueBatch(tasks) => {
-                if gpu_engine.is_none() {
-                    match pollster::block_on(create_headless_engine()) {
-                        Ok(eng) => gpu_engine = Some(eng),
-                        Err(e) => {
-                            if let Some(first) = tasks.first() {
-                                emitter.send(ExportProgressEvent::ClipFailed {
-                                    clip_path: first.clip.path.clone(),
-                                    error: format!("Failed to initialize export GPU device: {e:#}"),
-                                });
-                            }
-                            emitter.send(ExportProgressEvent::BatchIdle);
-                            continue;
-                        }
-                    }
-                }
+    loop {
+        let (job, cancel_flag) = {
+            let (lock, cvar) = &*shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.shutdown && guard.pending.is_empty() {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.shutdown {
+                return;
+            }
+            match guard.pop_next_active() {
+                Some(next) => next,
+                None => continue,
+            }
+        };
 
-                let eng = gpu_engine.as_mut().unwrap();
-                let total = tasks.len();
-                for (idx, task) in tasks.into_iter().enumerate() {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if let Err(err) =
-                        execute_single_task(eng, &task, idx, total, &emitter, &cancel_flag)
-                    {
-                        emitter.send(ExportProgressEvent::ClipFailed {
-                            clip_path: task.clip.path.clone(),
-                            error: format!("{err:#}"),
-                        });
-                    }
+        if gpu_engine.is_none() {
+            match pollster::block_on(create_headless_engine()) {
+                Ok(eng) => gpu_engine = Some(eng),
+                Err(e) => {
+                    emitter.send(ExportProgressEvent::JobFailed {
+                        job_id: job.id,
+                        clip_path: job.task.clip.path.clone(),
+                        measure_only: job.task.measure_only,
+                        error: format!("Failed to initialize export GPU device: {e:#}"),
+                    });
+                    finish_active_and_maybe_emit_idle(&shared, &emitter);
+                    continue;
                 }
-                emitter.send(ExportProgressEvent::BatchIdle);
             }
         }
+
+        let eng = gpu_engine.as_mut().unwrap();
+        match execute_single_task(eng, &job, &emitter, &cancel_flag) {
+            Ok(TaskOutcome::Completed) => {}
+            Ok(TaskOutcome::Cancelled) => {
+                emitter.send(ExportProgressEvent::JobCancelled {
+                    job_id: job.id,
+                    clip_path: job.task.clip.path.clone(),
+                    measure_only: job.task.measure_only,
+                });
+            }
+            Err(err) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    emitter.send(ExportProgressEvent::JobCancelled {
+                        job_id: job.id,
+                        clip_path: job.task.clip.path.clone(),
+                        measure_only: job.task.measure_only,
+                    });
+                } else {
+                    emitter.send(ExportProgressEvent::JobFailed {
+                        job_id: job.id,
+                        clip_path: job.task.clip.path.clone(),
+                        measure_only: job.task.measure_only,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        }
+
+        finish_active_and_maybe_emit_idle(&shared, &emitter);
     }
 }
 
 fn execute_single_task(
     gpu: &mut GpuGradingEngine,
-    task: &ExportTask,
-    queue_index: usize,
-    queue_total: usize,
+    job: &QueuedJob,
     emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<TaskOutcome> {
+    let task = &job.task;
+    let job_id = job.id;
+
     // Load LUT if configured on clip
     if let Some(lut_path) = &task.edit.grade.lut_path {
         let lut = CubeLut::from_file(lut_path)?;
@@ -318,13 +615,13 @@ fn execute_single_task(
                 &task.edit.grade,
                 range,
                 state_hash,
-                queue_index,
-                queue_total,
+                job_id,
                 task.measure_only,
                 emitter,
                 cancel_flag,
             )?;
             emitter.send(ExportProgressEvent::Measured {
+                job_id,
                 clip_path: task.clip.path.clone(),
                 measurement: m,
             });
@@ -332,8 +629,11 @@ fn execute_single_task(
         }
     };
 
-    if task.measure_only || cancel_flag.load(Ordering::SeqCst) {
-        return Ok(());
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Ok(TaskOutcome::Cancelled);
+    }
+    if task.measure_only {
+        return Ok(TaskOutcome::Completed);
     }
 
     // Pass 2: Hardware AV1 UHQ + Opus 320k Encode via NVEncC64.exe
@@ -360,16 +660,20 @@ fn execute_single_task(
         let temp_wav = std::env::temp_dir().join(format!(
             "headroom_trim_{}_{}.wav",
             std::process::id(),
-            queue_index
+            job_id.0
         ));
         emitter.send(ExportProgressEvent::Started {
+            job_id,
             clip_path: task.clip.path.clone(),
-            queue_index,
-            queue_total,
             phase: Cow::Borrowed("Extracting trimmed PCM audio..."),
             measure_only: false,
         });
-        if extract_trimmed_wav(&task.clip.path, range.start_sec, range.end_sec, &temp_wav)? {
+        let wav_res = extract_trimmed_wav(&task.clip.path, range.start_sec, range.end_sec, &temp_wav);
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&temp_wav);
+            return Ok(TaskOutcome::Cancelled);
+        }
+        if wav_res? {
             temp_wav_cleanup = Some(temp_wav.clone());
             Some(temp_wav)
         } else {
@@ -379,7 +683,7 @@ fn execute_single_task(
         Some(task.clip.path.clone())
     };
 
-    let job = NvencExportJob {
+    let nvenc_job = NvencExportJob {
         source_video: task.clip.path.clone(),
         output_video: out_path.clone(),
         width: task.clip.width & !1,
@@ -396,24 +700,16 @@ fn execute_single_task(
     };
 
     let encode_res = if use_avhw_fast_path {
-        run_nvencc_avhw_fast_path(
-            &nvencc_bin,
-            &job,
-            queue_index,
-            queue_total,
-            emitter,
-            cancel_flag,
-        )
+        run_nvencc_avhw_fast_path(&nvencc_bin, &nvenc_job, job_id, emitter, cancel_flag)
     } else {
         run_nvencc_graded_p010_pipe(
             gpu,
             &nvencc_bin,
-            &job,
+            &nvenc_job,
             &task.clip,
             &task.edit.grade,
             range,
-            queue_index,
-            queue_total,
+            job_id,
             emitter,
             cancel_flag,
         )
@@ -422,12 +718,11 @@ fn execute_single_task(
     if let Some(wav) = temp_wav_cleanup {
         let _ = std::fs::remove_file(wav);
     }
-    encode_res?;
-
     if cancel_flag.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(&out_path);
-        bail!("Export cancelled");
+        return Ok(TaskOutcome::Cancelled);
     }
+    encode_res?;
 
     if !out_path.exists() {
         bail!(
@@ -441,12 +736,14 @@ fn execute_single_task(
         .context("Failed to sync CreationTime and LastWriteTime onto exported MP4")?;
 
     emitter.send(ExportProgressEvent::ClipFinished {
+        job_id,
         clip_path: task.clip.path.clone(),
         output_path: out_path,
         measurement,
+        export_signature: task.export_signature,
     });
 
-    Ok(())
+    Ok(TaskOutcome::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,8 +753,7 @@ fn measure_clip_hdr10_on_gpu(
     grade: &GradeParams,
     range: TrimRange,
     state_hash: u64,
-    queue_index: usize,
-    queue_total: usize,
+    job_id: ExportJobId,
     measure_only: bool,
     emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
@@ -465,9 +761,8 @@ fn measure_clip_hdr10_on_gpu(
     let span_sec = range.span_sec();
     let phase: Cow<'static, str> = Cow::Borrowed("Measuring MaxCLL / MaxFALL...");
     emitter.send(ExportProgressEvent::Started {
+        job_id,
         clip_path: clip.path.clone(),
-        queue_index,
-        queue_total,
         phase: phase.clone(),
         measure_only,
     });
@@ -519,9 +814,8 @@ fn measure_clip_hdr10_on_gpu(
             if count.is_multiple_of(progress_stride) {
                 let elapsed = t0.elapsed().as_secs_f32().max(0.001);
                 emitter.send(ExportProgressEvent::Progress {
+                    job_id,
                     clip_path: clip.path.clone(),
-                    queue_index,
-                    queue_total,
                     phase: phase.clone(),
                     fraction: (count as f32 / est_total as f32).clamp(0.0, 0.99),
                     fps: count as f32 / elapsed,
@@ -549,17 +843,15 @@ fn measure_clip_hdr10_on_gpu(
 fn run_nvencc_avhw_fast_path(
     nvencc_bin: &Path,
     job: &NvencExportJob,
-    queue_index: usize,
-    queue_total: usize,
+    job_id: ExportJobId,
     emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let args = job.build_nvencc_args();
     let phase = Cow::Borrowed("Encoding AV1 UHQ (NVEncC --avhw)...");
     emitter.send(ExportProgressEvent::Started {
+        job_id,
         clip_path: job.source_video.clone(),
-        queue_index,
-        queue_total,
         phase: phase.clone(),
         measure_only: false,
     });
@@ -591,9 +883,8 @@ fn run_nvencc_avhw_fast_path(
             let line = String::from_utf8_lossy(&buf);
             if let Some((pct, fps)) = parse_nvencc_progress(&line) {
                 emitter.send(ExportProgressEvent::Progress {
+                    job_id,
                     clip_path: job.source_video.clone(),
-                    queue_index,
-                    queue_total,
                     phase: phase.clone(),
                     fraction: (pct / 100.0).clamp(0.0, 0.99),
                     fps,
@@ -618,17 +909,15 @@ fn run_nvencc_graded_p010_pipe(
     clip: &MediaClipInfo,
     grade: &GradeParams,
     range: TrimRange,
-    queue_index: usize,
-    queue_total: usize,
+    job_id: ExportJobId,
     emitter: &EventEmitter,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let args = job.build_nvencc_args();
     let phase = Cow::Borrowed("Grading & Encoding AV1 UHQ...");
     emitter.send(ExportProgressEvent::Started {
+        job_id,
         clip_path: job.source_video.clone(),
-        queue_index,
-        queue_total,
         phase: phase.clone(),
         measure_only: false,
     });
@@ -710,9 +999,8 @@ fn run_nvencc_graded_p010_pipe(
                 if encoded_frames.is_multiple_of(6) {
                     let elapsed = t0.elapsed().as_secs_f32().max(0.001);
                     emitter.send(ExportProgressEvent::Progress {
+                        job_id,
                         clip_path: job.source_video.clone(),
-                        queue_index,
-                        queue_total,
                         phase: phase.clone(),
                         fraction: (encoded_frames as f32 / est_frames as f32).clamp(0.0, 0.99),
                         fps: encoded_frames as f32 / elapsed,
@@ -835,4 +1123,163 @@ fn parse_nvencc_progress(line: &str) -> Option<(f32, f32)> {
         .and_then(|tok| tok.parse::<f32>().ok())
         .unwrap_or(0.0);
     Some((pct, fps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use headroom_core::ResolvedColorProfile;
+
+    fn dummy_task(name: &str, measure_only: bool) -> ExportTask {
+        ExportTask {
+            clip: MediaClipInfo {
+                path: PathBuf::from(format!("/clips/{name}")),
+                file_name: name.to_owned(),
+                width: 3840,
+                height: 2160,
+                fps_num: 24,
+                fps_den: 1,
+                duration_sec: 10.0,
+                full_range: false,
+                has_audio: true,
+                detected_profile: ResolvedColorProfile::HdrPqBt2020,
+                global_metadata: Vec::new(),
+            },
+            edit: ClipEditState::default(),
+            export_dir: PathBuf::from("/exports"),
+            mastering_display: MasteringDisplayPreset::default(),
+            measure_only,
+            export_signature: 42,
+        }
+    }
+
+    #[test]
+    fn queue_enqueue_requeue_priority_measure_and_cancels() {
+        let mut q = QueueShared::default();
+        assert!(q.counts().is_idle());
+
+        // Enqueue A and B while idle, then pop A as active
+        let ids = q.enqueue_exports(vec![dummy_task("A.MP4", false), dummy_task("B.MP4", false)]);
+        assert_eq!(ids, vec![ExportJobId(1), ExportJobId(2)]);
+        let (active_a, cancel_a) = q.pop_next_active().expect("A active");
+        assert_eq!(active_a.id, ExportJobId(1));
+        assert_eq!(
+            q.clip_queue_status(Path::new("/clips/A.MP4")),
+            Some(ClipQueueStatus::InProgress {
+                job_id: ExportJobId(1)
+            })
+        );
+        assert_eq!(
+            q.clip_queue_status(Path::new("/clips/B.MP4")),
+            Some(ClipQueueStatus::Queued {
+                job_id: ExportJobId(2),
+                position: 1
+            })
+        );
+
+        // Enqueue C dynamically while A is active
+        let ids_c = q.enqueue_exports(vec![dummy_task("C.MP4", false)]);
+        assert_eq!(ids_c, vec![ExportJobId(3)]);
+        assert_eq!(
+            q.counts(),
+            QueueCounts {
+                has_active: true,
+                pending_exports: 2,
+                pending_measures: 0,
+            }
+        );
+
+        // Re-queuing pending B moves it to the back with a new job ID
+        let ids_b2 = q.enqueue_exports(vec![dummy_task("B.MP4", false)]);
+        assert_eq!(ids_b2, vec![ExportJobId(4)]);
+        assert_eq!(
+            q.clip_queue_status(Path::new("/clips/C.MP4")),
+            Some(ClipQueueStatus::Queued {
+                job_id: ExportJobId(3),
+                position: 1
+            })
+        );
+        assert_eq!(
+            q.clip_queue_status(Path::new("/clips/B.MP4")),
+            Some(ClipQueueStatus::Queued {
+                job_id: ExportJobId(4),
+                position: 2
+            })
+        );
+
+        // Re-queuing active A sets A's cancel flag and appends fresh A at the back
+        let ids_a2 = q.enqueue_exports(vec![dummy_task("A.MP4", false)]);
+        assert_eq!(ids_a2, vec![ExportJobId(5)]);
+        assert!(cancel_a.load(Ordering::SeqCst));
+        assert_eq!(
+            q.clip_queue_status(Path::new("/clips/A.MP4")),
+            Some(ClipQueueStatus::InProgress {
+                job_id: ExportJobId(1)
+            })
+        );
+
+        // Priority measure inserts ahead of pending exports and preserves FIFO among measures
+        let m_c = q.enqueue_measure(dummy_task("C.MP4", true));
+        let m_b = q.enqueue_measure(dummy_task("B.MP4", true));
+        assert_eq!(m_c, ExportJobId(6));
+        assert_eq!(m_b, ExportJobId(7));
+        // Duplicate measure for C replaces old pending measure
+        let m_c2 = q.enqueue_measure(dummy_task("C.MP4", true));
+        assert_eq!(m_c2, ExportJobId(8));
+
+        let order: Vec<(u64, bool)> = q
+            .pending
+            .iter()
+            .map(|j| (j.id.0, j.task.measure_only))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (7, true),  // B measure
+                (8, true),  // C measure
+                (3, false), // C export
+                (4, false), // B export
+                (5, false), // A re-queued export
+            ]
+        );
+        // Pending measure does not shift 1-based export position
+        assert_eq!(
+            q.clip_queue_status(Path::new("/clips/C.MP4")),
+            Some(ClipQueueStatus::Queued {
+                job_id: ExportJobId(3),
+                position: 1
+            })
+        );
+
+        // cancel_clip removes pending B export without touching B measure or other exports
+        assert_eq!(
+            q.cancel_clip(Path::new("/clips/B.MP4")),
+            Some(ExportJobId(4))
+        );
+        assert_eq!(q.clip_queue_status(Path::new("/clips/B.MP4")), None);
+        assert_eq!(
+            q.counts(),
+            QueueCounts {
+                has_active: true,
+                pending_exports: 2,
+                pending_measures: 2,
+            }
+        );
+
+        // Simulate A finishing & popping next active (B measure)
+        q.active = None;
+        let (next_m, cancel_m) = q.pop_next_active().expect("B measure active");
+        assert_eq!(next_m.id, ExportJobId(7));
+        assert!(!cancel_m.load(Ordering::SeqCst));
+
+        // cancel_current sets only active cancel flag and keeps pending intact
+        assert_eq!(q.cancel_current(), Some(ExportJobId(7)));
+        assert!(cancel_m.load(Ordering::SeqCst));
+        assert_eq!(q.pending.len(), 3);
+
+        // cancel_all cancels active and drains all pending jobs
+        let drained = q.cancel_all();
+        assert_eq!(drained.len(), 3);
+        assert!(q.pending.is_empty());
+    }
 }

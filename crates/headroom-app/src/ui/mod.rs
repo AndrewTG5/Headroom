@@ -47,6 +47,7 @@ pub fn draw_ui(
 
     toolbar::draw_top_toolbar(root_ui, state, gpu);
     grading_dock::draw_right_grading_dock(root_ui, state, gpu);
+    state.sync_exported_states();
     bottom_dock::draw_bottom_dock(root_ui, state, gpu);
 
     // Transparent CentralPanel lets `Rgba16Float` scRGB HDR video render directly into the swapchain!

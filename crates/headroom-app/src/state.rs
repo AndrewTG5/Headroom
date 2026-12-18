@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use headroom_core::{
@@ -7,8 +9,9 @@ use headroom_core::{
 };
 use headroom_gpu::{GpuGradingEngine, ScopeSnapshot};
 use headroom_media::{
-    BatchExportManager, ExportProgressEvent, ExportTask, InteractivePlayer, MediaClipInfo,
-    PlayerCommand, ThumbnailGenerator, ThumbnailRequest, Waker, probe_media_clip,
+    BatchExportManager, ClipQueueStatus, ExportJobId, ExportProgressEvent, ExportTask,
+    InteractivePlayer, MediaClipInfo, PlayerCommand, QueueCounts, ThumbnailGenerator,
+    ThumbnailRequest, Waker, probe_media_clip,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +74,26 @@ pub enum ViewportZoom {
 pub enum ClipExportState {
     #[default]
     Idle,
-    Queued,
-    InProgress,
-    Done(PathBuf),
+    Queued {
+        job_id: ExportJobId,
+    },
+    InProgress {
+        job_id: ExportJobId,
+    },
+    Done {
+        output_path: PathBuf,
+        export_signature: u64,
+    },
     Failed(String),
+}
+
+impl ClipExportState {
+    pub fn job_id(&self) -> Option<ExportJobId> {
+        match *self {
+            Self::Queued { job_id } | Self::InProgress { job_id } => Some(job_id),
+            Self::Idle | Self::Done { .. } | Self::Failed(_) => None,
+        }
+    }
 }
 
 pub struct ClipEntry {
@@ -85,15 +104,29 @@ pub struct ClipEntry {
     pub thumbnail: Option<egui::TextureHandle>,
 }
 
+impl ClipEntry {
+    /// Hash of all per-clip and global parameters that affect the exported output file.
+    pub fn export_signature(&self, settings: &AppSettings) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.edit
+            .measurement_hash(self.info.duration_sec, self.info.detected_profile)
+            .hash(&mut h);
+        settings.mastering_display.hash(&mut h);
+        settings.export_dir.hash(&mut h);
+        h.finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActiveExportBanner {
     pub running: bool,
-    pub queue_index: usize,
-    pub queue_total: usize,
+    pub active_job_id: Option<ExportJobId>,
     pub clip_name: String,
     pub phase: Cow<'static, str>,
     pub fraction: f32,
     pub fps: f32,
+    pub pending_exports: usize,
+    pub pending_measures: usize,
 }
 
 pub struct HeadroomState {
@@ -245,11 +278,20 @@ impl HeadroomState {
                         detected_profile: info.detected_profile,
                         full_range: info.full_range,
                     });
+                    let export_state = match self.exporter.clip_queue_status(&info.path) {
+                        Some(ClipQueueStatus::InProgress { job_id }) => {
+                            ClipExportState::InProgress { job_id }
+                        }
+                        Some(ClipQueueStatus::Queued { job_id, .. }) => {
+                            ClipExportState::Queued { job_id }
+                        }
+                        None => ClipExportState::Idle,
+                    };
                     loaded.push(ClipEntry {
                         info,
                         edit: ClipEditState::default(),
                         selected: false,
-                        export_state: ClipExportState::Idle,
+                        export_state,
                         thumbnail: None,
                     });
                 }
@@ -441,39 +483,131 @@ impl HeadroomState {
         }
     }
 
+    /// Clears `Done` export badges whenever a clip's grade, trim, mastering display, or export
+    /// directory changed since that clip was exported.
+    pub fn sync_exported_states(&mut self) {
+        for clip in &mut self.clips {
+            if let ClipExportState::Done {
+                export_signature, ..
+            } = clip.export_state
+                && export_signature != clip.export_signature(&self.settings)
+            {
+                clip.export_state = ClipExportState::Idle;
+            }
+        }
+    }
+
+    pub fn sync_queue_counts(&mut self) {
+        let counts = self.exporter.queue_counts();
+        self.export_banner.pending_exports = counts.pending_exports;
+        self.export_banner.pending_measures = counts.pending_measures;
+        self.export_banner.running = !counts.is_idle();
+        if counts.is_idle() {
+            self.export_banner.active_job_id = None;
+        }
+    }
+
     pub fn enqueue_measure_active(&mut self) {
         let Some(idx) = self.active_idx else {
             return;
         };
         let entry = &self.clips[idx];
-        self.export_banner.running = true;
-        self.exporter.submit_batch(vec![ExportTask {
+        let export_signature = entry.export_signature(&self.settings);
+        self.exporter.enqueue_measure(ExportTask {
             clip: entry.info.clone(),
             edit: entry.edit.clone(),
             export_dir: self.settings.export_dir.clone(),
             mastering_display: self.settings.mastering_display,
             measure_only: true,
-        }]);
+            export_signature,
+        });
+        self.sync_queue_counts();
     }
 
     pub fn enqueue_export_indices(&mut self, indices: Vec<usize>) {
+        self.sync_exported_states();
+        let mut seen = Vec::with_capacity(indices.len());
         let mut tasks = Vec::with_capacity(indices.len());
-        for &i in &indices {
-            if let Some(entry) = self.clips.get_mut(i) {
-                entry.export_state = ClipExportState::Queued;
-                tasks.push(ExportTask {
-                    clip: entry.info.clone(),
-                    edit: entry.edit.clone(),
-                    export_dir: self.settings.export_dir.clone(),
-                    mastering_display: self.settings.mastering_display,
-                    measure_only: false,
-                });
+        for i in indices {
+            if i >= self.clips.len() || seen.contains(&i) {
+                continue;
             }
+            seen.push(i);
+            let entry = &self.clips[i];
+            let export_signature = entry.export_signature(&self.settings);
+            tasks.push(ExportTask {
+                clip: entry.info.clone(),
+                edit: entry.edit.clone(),
+                export_dir: self.settings.export_dir.clone(),
+                mastering_display: self.settings.mastering_display,
+                measure_only: false,
+                export_signature,
+            });
         }
         if !tasks.is_empty() {
-            self.export_banner.running = true;
-            self.exporter.submit_batch(tasks);
+            let job_ids = self.exporter.enqueue_exports(tasks);
+            for (idx, job_id) in seen.into_iter().zip(job_ids) {
+                self.clips[idx].export_state = ClipExportState::Queued { job_id };
+            }
+            self.sync_queue_counts();
         }
+    }
+
+    pub fn unexported_indices(&self) -> Vec<usize> {
+        self.clips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                matches!(
+                    c.export_state,
+                    ClipExportState::Idle | ClipExportState::Failed(_)
+                )
+                .then_some(i)
+            })
+            .collect()
+    }
+
+    pub fn cancel_current_export(&mut self) {
+        if self.exporter.cancel_current().is_some() {
+            self.status_message = Some("Cancelling current export...".to_owned());
+        }
+        self.sync_queue_counts();
+    }
+
+    pub fn cancel_all_exports(&mut self) {
+        let removed = self.exporter.cancel_all();
+        for (job_id, clip_path, measure_only) in removed {
+            if !measure_only
+                && let Some(c) = self.clips.iter_mut().find(|c| c.info.path == clip_path)
+                && c.export_state.job_id() == Some(job_id)
+            {
+                c.export_state = ClipExportState::Idle;
+            }
+        }
+        self.status_message = Some("Cancelled all exports".to_owned());
+        self.sync_queue_counts();
+    }
+
+    pub fn cancel_clip_export(&mut self, idx: usize) {
+        let Some(clip_path) = self.clips.get(idx).map(|c| c.info.path.clone()) else {
+            return;
+        };
+        let cancelled = self.exporter.cancel_clip(&clip_path);
+        if let Some(clip) = self.clips.get_mut(idx)
+            && matches!(
+                clip.export_state,
+                ClipExportState::Queued { .. } | ClipExportState::InProgress { .. }
+            )
+        {
+            clip.export_state = ClipExportState::Idle;
+        }
+        if cancelled.is_some() {
+            self.status_message = Some(format!(
+                "Cancelled export for {}",
+                self.clips[idx].info.file_name
+            ));
+        }
+        self.sync_queue_counts();
     }
 
     pub fn selected_indices(&self) -> Vec<usize> {
@@ -521,6 +655,8 @@ impl HeadroomState {
         for evt in self.exporter.drain_events() {
             self.handle_export_event(evt);
         }
+        self.sync_queue_counts();
+        self.sync_exported_states();
 
         // 2. Poll live preview decoder
         let (maybe_frame, ended_pts, maybe_err) = self.player.poll_latest();
@@ -604,10 +740,13 @@ impl HeadroomState {
     }
 
     pub fn handle_export_event(&mut self, evt: ExportProgressEvent) {
+        let counts = self.exporter.queue_counts();
         apply_export_progress_event(
             &mut self.clips,
+            &self.settings,
             &mut self.export_banner,
             &mut self.status_message,
+            counts,
             evt,
         );
     }
@@ -672,22 +811,22 @@ fn propagate_lut_to_matching_clog_clips(
 
 fn apply_export_progress_event(
     clips: &mut [ClipEntry],
+    settings: &AppSettings,
     export_banner: &mut ActiveExportBanner,
     status_message: &mut Option<String>,
+    counts: QueueCounts,
     evt: ExportProgressEvent,
 ) {
     match evt {
         ExportProgressEvent::Started {
+            job_id,
             clip_path,
-            queue_index,
-            queue_total,
             phase,
             measure_only,
         } => {
             *export_banner = ActiveExportBanner {
                 running: true,
-                queue_index,
-                queue_total,
+                active_job_id: Some(job_id),
                 clip_name: clip_path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -695,31 +834,36 @@ fn apply_export_progress_event(
                 phase,
                 fraction: 0.0,
                 fps: 0.0,
+                pending_exports: counts.pending_exports,
+                pending_measures: counts.pending_measures,
             };
             if !measure_only
                 && let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path)
+                && (c.export_state.job_id().is_none() || c.export_state.job_id() == Some(job_id))
             {
-                c.export_state = ClipExportState::InProgress;
+                c.export_state = ClipExportState::InProgress { job_id };
             }
         }
         ExportProgressEvent::Progress {
-            queue_index,
-            queue_total,
+            job_id,
             phase,
             fraction,
             fps,
             ..
         } => {
-            export_banner.running = true;
-            export_banner.queue_index = queue_index;
-            export_banner.queue_total = queue_total;
-            export_banner.phase = phase;
-            export_banner.fraction = fraction;
-            export_banner.fps = fps;
+            if export_banner.active_job_id == Some(job_id) {
+                export_banner.running = true;
+                export_banner.phase = phase;
+                export_banner.fraction = fraction;
+                export_banner.fps = fps;
+                export_banner.pending_exports = counts.pending_exports;
+                export_banner.pending_measures = counts.pending_measures;
+            }
         }
         ExportProgressEvent::Measured {
             clip_path,
             measurement,
+            ..
         } => {
             if let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path) {
                 c.edit.cached_hdr10 = Some(measurement);
@@ -730,36 +874,67 @@ fn apply_export_progress_event(
             }
         }
         ExportProgressEvent::ClipFinished {
+            job_id,
             clip_path,
             output_path,
             measurement,
+            export_signature,
         } => {
             if let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path) {
                 c.edit.cached_hdr10 = Some(measurement);
-                c.export_state = ClipExportState::Done(output_path.clone());
-                *status_message = Some(format!(
-                    "Exported {} (MaxCLL {}, MaxFALL {})",
-                    output_path.display(),
-                    measurement.max_cll,
-                    measurement.max_fall
-                ));
+                if c.export_state.job_id() == Some(job_id) {
+                    if c.export_signature(settings) == export_signature {
+                        c.export_state = ClipExportState::Done {
+                            output_path: output_path.clone(),
+                            export_signature,
+                        };
+                    } else {
+                        c.export_state = ClipExportState::Idle;
+                    }
+                }
+            }
+            *status_message = Some(format!(
+                "Exported {} (MaxCLL {}, MaxFALL {})",
+                output_path.display(),
+                measurement.max_cll,
+                measurement.max_fall
+            ));
+        }
+        ExportProgressEvent::JobCancelled {
+            job_id,
+            clip_path,
+            measure_only,
+        } => {
+            if !measure_only
+                && let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path)
+                && c.export_state.job_id() == Some(job_id)
+            {
+                c.export_state = ClipExportState::Idle;
+            }
+            if export_banner.active_job_id == Some(job_id) {
+                export_banner.active_job_id = None;
             }
         }
-        ExportProgressEvent::ClipFailed { clip_path, error } => {
-            if let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path) {
+        ExportProgressEvent::JobFailed {
+            job_id,
+            clip_path,
+            measure_only,
+            error,
+        } => {
+            if !measure_only
+                && let Some(c) = clips.iter_mut().find(|c| c.info.path == clip_path)
+                && c.export_state.job_id() == Some(job_id)
+            {
                 c.export_state = ClipExportState::Failed(error.clone());
             }
             *status_message = Some(format!("Export failed: {error}"));
         }
-        ExportProgressEvent::BatchIdle => {
-            export_banner.running = false;
-            for c in clips {
-                if matches!(
-                    c.export_state,
-                    ClipExportState::Queued | ClipExportState::InProgress
-                ) {
-                    c.export_state = ClipExportState::Idle;
-                }
+        ExportProgressEvent::QueueIdle => {
+            if counts.is_idle() {
+                export_banner.running = false;
+                export_banner.active_job_id = None;
+                export_banner.pending_exports = 0;
+                export_banner.pending_measures = 0;
             }
         }
     }
@@ -823,45 +998,69 @@ mod tests {
     }
 
     #[test]
-    fn export_events_transition_queued_in_progress_done_and_cancel_cleanup() {
+    fn export_events_transition_queued_in_progress_done_cancel_and_fail() {
+        let settings = AppSettings::default();
         let mut clips = vec![
             dummy_clip("A.MP4"),
             dummy_clip("B.MP4"),
             dummy_clip("C.MP4"),
         ];
+        let sig_a = clips[0].export_signature(&settings);
         let path_a = clips[0].info.path.clone();
         let path_b = clips[1].info.path.clone();
-        clips[0].export_state = ClipExportState::Queued;
-        clips[1].export_state = ClipExportState::Queued;
-        clips[2].export_state = ClipExportState::Queued;
+        let path_c = clips[2].info.path.clone();
+        let job_a = ExportJobId(1);
+        let job_b = ExportJobId(2);
+        let job_c = ExportJobId(3);
+        clips[0].export_state = ClipExportState::Queued { job_id: job_a };
+        clips[1].export_state = ClipExportState::Queued { job_id: job_b };
+        clips[2].export_state = ClipExportState::Queued { job_id: job_c };
         let mut banner = ActiveExportBanner::default();
         let mut status = None;
+        let busy_counts = QueueCounts {
+            has_active: true,
+            pending_exports: 2,
+            pending_measures: 0,
+        };
 
         // Clip A starts export -> InProgress
         apply_export_progress_event(
             &mut clips,
+            &settings,
             &mut banner,
             &mut status,
+            busy_counts,
             ExportProgressEvent::Started {
+                job_id: job_a,
                 clip_path: path_a.clone(),
-                queue_index: 0,
-                queue_total: 3,
                 phase: Cow::Borrowed("Measuring MaxCLL / MaxFALL..."),
                 measure_only: false,
             },
         );
-        assert_eq!(clips[0].export_state, ClipExportState::InProgress);
-        assert_eq!(clips[1].export_state, ClipExportState::Queued);
-        assert_eq!(clips[2].export_state, ClipExportState::Queued);
+        assert_eq!(
+            clips[0].export_state,
+            ClipExportState::InProgress { job_id: job_a }
+        );
+        assert_eq!(
+            clips[1].export_state,
+            ClipExportState::Queued { job_id: job_b }
+        );
+        assert_eq!(
+            clips[2].export_state,
+            ClipExportState::Queued { job_id: job_c }
+        );
         assert!(banner.running);
 
         // Clip A finishes -> Done
         let out_a = PathBuf::from("/exports/A.MP4");
         apply_export_progress_event(
             &mut clips,
+            &settings,
             &mut banner,
             &mut status,
+            busy_counts,
             ExportProgressEvent::ClipFinished {
+                job_id: job_a,
                 clip_path: path_a,
                 output_path: out_a.clone(),
                 measurement: Hdr10Measurement {
@@ -869,80 +1068,329 @@ mod tests {
                     max_fall: 200,
                     state_hash: 1,
                 },
+                export_signature: sig_a,
             },
         );
-        assert_eq!(clips[0].export_state, ClipExportState::Done(out_a.clone()));
+        assert_eq!(
+            clips[0].export_state,
+            ClipExportState::Done {
+                output_path: out_a.clone(),
+                export_signature: sig_a,
+            }
+        );
 
-        // Clip B starts -> InProgress, then fails on cancel -> Failed; Clip C stays Queued until BatchIdle
+        // Clip B starts -> InProgress, then explicitly cancelled -> Idle
         apply_export_progress_event(
             &mut clips,
+            &settings,
             &mut banner,
             &mut status,
+            busy_counts,
             ExportProgressEvent::Started {
+                job_id: job_b,
                 clip_path: path_b.clone(),
-                queue_index: 1,
-                queue_total: 3,
                 phase: Cow::Borrowed("Grading & Encoding AV1 UHQ..."),
                 measure_only: false,
             },
         );
-        assert_eq!(clips[1].export_state, ClipExportState::InProgress);
+        assert_eq!(
+            clips[1].export_state,
+            ClipExportState::InProgress { job_id: job_b }
+        );
 
         apply_export_progress_event(
             &mut clips,
+            &settings,
             &mut banner,
             &mut status,
-            ExportProgressEvent::ClipFailed {
+            busy_counts,
+            ExportProgressEvent::JobCancelled {
+                job_id: job_b,
                 clip_path: path_b,
-                error: "Export cancelled".to_owned(),
+                measure_only: false,
+            },
+        );
+        assert_eq!(clips[1].export_state, ClipExportState::Idle);
+
+        // Clip C starts -> InProgress, then fails on genuine error -> Failed
+        apply_export_progress_event(
+            &mut clips,
+            &settings,
+            &mut banner,
+            &mut status,
+            busy_counts,
+            ExportProgressEvent::Started {
+                job_id: job_c,
+                clip_path: path_c.clone(),
+                phase: Cow::Borrowed("Grading & Encoding AV1 UHQ..."),
+                measure_only: false,
+            },
+        );
+        apply_export_progress_event(
+            &mut clips,
+            &settings,
+            &mut banner,
+            &mut status,
+            QueueCounts::default(),
+            ExportProgressEvent::JobFailed {
+                job_id: job_c,
+                clip_path: path_c,
+                measure_only: false,
+                error: "NVEncC64.exe exited with status 1".to_owned(),
             },
         );
         assert_eq!(
-            clips[1].export_state,
-            ClipExportState::Failed("Export cancelled".to_owned())
+            clips[2].export_state,
+            ClipExportState::Failed("NVEncC64.exe exited with status 1".to_owned())
         );
 
-        // BatchIdle resets unstarted Queued clip C to Idle, keeping Done (A) and Failed (B)
+        // QueueIdle clears banner only when counts are idle
         apply_export_progress_event(
             &mut clips,
+            &settings,
             &mut banner,
             &mut status,
-            ExportProgressEvent::BatchIdle,
+            busy_counts,
+            ExportProgressEvent::QueueIdle,
+        );
+        assert!(banner.running);
+
+        apply_export_progress_event(
+            &mut clips,
+            &settings,
+            &mut banner,
+            &mut status,
+            QueueCounts::default(),
+            ExportProgressEvent::QueueIdle,
         );
         assert!(!banner.running);
-        assert_eq!(clips[0].export_state, ClipExportState::Done(out_a));
         assert_eq!(
-            clips[1].export_state,
-            ClipExportState::Failed("Export cancelled".to_owned())
+            clips[0].export_state,
+            ClipExportState::Done {
+                output_path: out_a,
+                export_signature: sig_a,
+            }
         );
-        assert_eq!(clips[2].export_state, ClipExportState::Idle);
+        assert_eq!(clips[1].export_state, ClipExportState::Idle);
+        assert_eq!(
+            clips[2].export_state,
+            ClipExportState::Failed("NVEncC64.exe exited with status 1".to_owned())
+        );
+    }
+
+    #[test]
+    fn requeue_ignores_stale_job_events_and_mid_export_edits_prevent_done() {
+        let settings = AppSettings::default();
+        let mut clips = vec![dummy_clip("A.MP4")];
+        let sig_old = clips[0].export_signature(&settings);
+        let path_a = clips[0].info.path.clone();
+        let old_job = ExportJobId(1);
+        let new_job = ExportJobId(2);
+        let mut banner = ActiveExportBanner::default();
+        let mut status = None;
+
+        // Clip A was re-queued with job 2 while stale job 1 was still winding down
+        clips[0].export_state = ClipExportState::Queued { job_id: new_job };
+
+        // Stale JobCancelled and ClipFinished for job 1 must NOT overwrite Queued { job_id: 2 }
+        apply_export_progress_event(
+            &mut clips,
+            &settings,
+            &mut banner,
+            &mut status,
+            QueueCounts::default(),
+            ExportProgressEvent::JobCancelled {
+                job_id: old_job,
+                clip_path: path_a.clone(),
+                measure_only: false,
+            },
+        );
+        assert_eq!(
+            clips[0].export_state,
+            ClipExportState::Queued { job_id: new_job }
+        );
+
+        apply_export_progress_event(
+            &mut clips,
+            &settings,
+            &mut banner,
+            &mut status,
+            QueueCounts::default(),
+            ExportProgressEvent::ClipFinished {
+                job_id: old_job,
+                clip_path: path_a.clone(),
+                output_path: PathBuf::from("/exports/A.MP4"),
+                measurement: Hdr10Measurement {
+                    max_cll: 800,
+                    max_fall: 150,
+                    state_hash: 1,
+                },
+                export_signature: sig_old,
+            },
+        );
+        assert_eq!(
+            clips[0].export_state,
+            ClipExportState::Queued { job_id: new_job }
+        );
+
+        // Now clip is edited while job 2 runs; when job 2 finishes with old signature, it resets to Idle
+        clips[0].export_state = ClipExportState::InProgress { job_id: new_job };
+        clips[0].edit.grade.exposure_ev = 0.5;
+        apply_export_progress_event(
+            &mut clips,
+            &settings,
+            &mut banner,
+            &mut status,
+            QueueCounts::default(),
+            ExportProgressEvent::ClipFinished {
+                job_id: new_job,
+                clip_path: path_a,
+                output_path: PathBuf::from("/exports/A.MP4"),
+                measurement: Hdr10Measurement {
+                    max_cll: 800,
+                    max_fall: 150,
+                    state_hash: 1,
+                },
+                export_signature: sig_old,
+            },
+        );
+        assert_eq!(clips[0].export_state, ClipExportState::Idle);
+    }
+
+    #[test]
+    fn sync_exported_states_clears_done_on_grade_trim_display_or_dir_change() {
+        let mut state = HeadroomState::new(None);
+        state.clips = vec![
+            dummy_clip("A.MP4"),
+            dummy_clip("B.MP4"),
+            dummy_clip("C.MP4"),
+            dummy_clip("D.MP4"),
+        ];
+
+        for clip in &mut state.clips {
+            let sig = clip.export_signature(&state.settings);
+            clip.export_state = ClipExportState::Done {
+                output_path: PathBuf::from(format!("/exports/{}", clip.info.file_name)),
+                export_signature: sig,
+            };
+        }
+
+        // Unchanged clip stays Done
+        state.sync_exported_states();
+        assert!(matches!(
+            state.clips[0].export_state,
+            ClipExportState::Done { .. }
+        ));
+
+        // Grade edit clears only clip 0
+        state.clips[0].edit.grade.contrast = 12.0;
+        // Trim edit clears only clip 1
+        state.clips[1].edit.trim_in_sec = Some(1.5);
+        state.sync_exported_states();
+        assert_eq!(state.clips[0].export_state, ClipExportState::Idle);
+        assert_eq!(state.clips[1].export_state, ClipExportState::Idle);
+        assert!(matches!(
+            state.clips[2].export_state,
+            ClipExportState::Done { .. }
+        ));
+
+        // Changing Mastering Display clears remaining Done clips
+        state.settings.mastering_display = MasteringDisplayPreset::Rec2020D65_1000_0001;
+        state.sync_exported_states();
+        assert_eq!(state.clips[2].export_state, ClipExportState::Idle);
+        assert_eq!(state.clips[3].export_state, ClipExportState::Idle);
+
+        // Re-mark clip 3 Done, then change export_dir -> clears Done
+        let sig3 = state.clips[3].export_signature(&state.settings);
+        state.clips[3].export_state = ClipExportState::Done {
+            output_path: PathBuf::from("/exports/D.MP4"),
+            export_signature: sig3,
+        };
+        state.settings.export_dir = PathBuf::from("/other_exports");
+        state.sync_exported_states();
+        assert_eq!(state.clips[3].export_state, ClipExportState::Idle);
+    }
+
+    #[test]
+    fn unexported_indices_filters_done_queued_and_in_progress() {
+        let mut state = HeadroomState::new(None);
+        state.clips = vec![
+            dummy_clip("idle.MP4"),
+            dummy_clip("queued.MP4"),
+            dummy_clip("in_progress.MP4"),
+            dummy_clip("done.MP4"),
+            dummy_clip("failed.MP4"),
+        ];
+        state.clips[1].export_state = ClipExportState::Queued {
+            job_id: ExportJobId(1),
+        };
+        state.clips[2].export_state = ClipExportState::InProgress {
+            job_id: ExportJobId(2),
+        };
+        let sig3 = state.clips[3].export_signature(&state.settings);
+        state.clips[3].export_state = ClipExportState::Done {
+            output_path: PathBuf::from("/exports/done.MP4"),
+            export_signature: sig3,
+        };
+        state.clips[4].export_state = ClipExportState::Failed("err".to_owned());
+
+        assert_eq!(state.unexported_indices(), vec![0, 4]);
     }
 
     #[test]
     fn measure_only_does_not_overwrite_export_state() {
+        let settings = AppSettings::default();
         let out_a = PathBuf::from("/exports/A.MP4");
-        let mut clips = vec![dummy_clip("A.MP4"), dummy_clip("B.MP4")];
-        clips[0].export_state = ClipExportState::Done(out_a.clone());
-        let paths = [clips[0].info.path.clone(), clips[1].info.path.clone()];
+        let mut clips = vec![
+            dummy_clip("A.MP4"),
+            dummy_clip("B.MP4"),
+            dummy_clip("C.MP4"),
+        ];
+        let sig_a = clips[0].export_signature(&settings);
+        clips[0].export_state = ClipExportState::Done {
+            output_path: out_a.clone(),
+            export_signature: sig_a,
+        };
+        clips[2].export_state = ClipExportState::Queued {
+            job_id: ExportJobId(5),
+        };
+        let paths = [
+            clips[0].info.path.clone(),
+            clips[1].info.path.clone(),
+            clips[2].info.path.clone(),
+        ];
         let mut banner = ActiveExportBanner::default();
         let mut status = None;
 
-        for clip_path in paths {
+        for (i, clip_path) in paths.into_iter().enumerate() {
             apply_export_progress_event(
                 &mut clips,
+                &settings,
                 &mut banner,
                 &mut status,
+                QueueCounts::default(),
                 ExportProgressEvent::Started {
+                    job_id: ExportJobId(10 + i as u64),
                     clip_path,
-                    queue_index: 0,
-                    queue_total: 1,
                     phase: Cow::Borrowed("Measuring MaxCLL / MaxFALL..."),
                     measure_only: true,
                 },
             );
         }
-        assert_eq!(clips[0].export_state, ClipExportState::Done(out_a));
+        assert_eq!(
+            clips[0].export_state,
+            ClipExportState::Done {
+                output_path: out_a,
+                export_signature: sig_a,
+            }
+        );
         assert_eq!(clips[1].export_state, ClipExportState::Idle);
+        assert_eq!(
+            clips[2].export_state,
+            ClipExportState::Queued {
+                job_id: ExportJobId(5)
+            }
+        );
     }
 
     fn dummy_clip_with_profile(name: &str, profile: ResolvedColorProfile) -> ClipEntry {

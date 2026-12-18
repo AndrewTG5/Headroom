@@ -1,5 +1,6 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use headroom_gpu::GpuGradingEngine;
+use headroom_media::ClipQueueStatus;
 
 use crate::state::{ClipExportState, HeadroomState};
 
@@ -92,6 +93,7 @@ pub fn draw_bottom_dock(
             if state.clips.len() > 1 {
                 ui.separator();
                 let mut clicked_clip: Option<(usize, bool, bool)> = None;
+                let mut cancelled_clip_idx: Option<usize> = None;
                 egui::ScrollArea::horizontal()
                     .id_salt("filmstrip_scroll")
                     .show(ui, |ui| {
@@ -176,34 +178,60 @@ pub fn draw_bottom_dock(
                                     Color32::from_gray(220),
                                 );
 
-                                // Top-right export status badge
-                                let (status_str, status_col, hover_detail) =
-                                    match &clip.export_state {
-                                        ClipExportState::Idle => ("", Color32::TRANSPARENT, None),
-                                        ClipExportState::Queued => {
-                                            ("Queued", Color32::from_rgb(235, 195, 100), None)
-                                        }
-                                        ClipExportState::InProgress => (
-                                            "In Progress",
-                                            Color32::from_rgb(100, 185, 245),
+                                // Top-right export status badge (+ per-clip cancel `×` button when Queued or In Progress)
+                                let (status_str, status_col, hover_detail, cancel_tip): (
+                                    String,
+                                    Color32,
+                                    Option<String>,
+                                    Option<&'static str>,
+                                ) = match &clip.export_state {
+                                    ClipExportState::Idle => {
+                                        (String::new(), Color32::TRANSPARENT, None, None)
+                                    }
+                                    ClipExportState::Queued { .. } => {
+                                        let label = match state
+                                            .exporter
+                                            .clip_queue_status(&clip.info.path)
+                                        {
+                                            Some(ClipQueueStatus::Queued { position, .. }) => {
+                                                format!("Queued #{position}")
+                                            }
+                                            _ => "Queued".to_owned(),
+                                        };
+                                        (
+                                            label,
+                                            Color32::from_rgb(235, 195, 100),
                                             None,
-                                        ),
-                                        ClipExportState::Done(p) => (
-                                            "Exported",
-                                            Color32::from_rgb(115, 225, 140),
-                                            Some(format!("Exported to {}", p.display())),
-                                        ),
-                                        ClipExportState::Failed(err) => (
-                                            "Failed",
-                                            Color32::from_rgb(240, 95, 95),
-                                            Some(format!("Export error: {err}")),
-                                        ),
-                                    };
+                                            Some("Remove from export queue"),
+                                        )
+                                    }
+                                    ClipExportState::InProgress { .. } => (
+                                        "In Progress".to_owned(),
+                                        Color32::from_rgb(100, 185, 245),
+                                        None,
+                                        Some("Cancel active export"),
+                                    ),
+                                    ClipExportState::Done { output_path, .. } => (
+                                        "Exported".to_owned(),
+                                        Color32::from_rgb(115, 225, 140),
+                                        Some(format!("Exported to {}", output_path.display())),
+                                        None,
+                                    ),
+                                    ClipExportState::Failed(err) => (
+                                        "Failed".to_owned(),
+                                        Color32::from_rgb(240, 95, 95),
+                                        Some(format!("Export error: {err}")),
+                                        None,
+                                    ),
+                                };
+                                let mut cancel_clicked = false;
+                                let mut cancel_hovered = false;
+                                let badge_right_offset = if cancel_tip.is_some() { 18.0 } else { 0.0 };
                                 if !status_str.is_empty() {
                                     let font = FontId::proportional(9.5);
                                     let text_w = painter
                                         .layout_no_wrap(
-                                            status_str.to_owned(),
+                                            status_str.clone(),
                                             font.clone(),
                                             status_col,
                                         )
@@ -211,7 +239,10 @@ pub fn draw_bottom_dock(
                                         .x;
                                     let pill_w = (text_w + 10.0).max(44.0);
                                     let st_rect = Rect::from_min_size(
-                                        Pos2::new(rect.right() - 5.0 - pill_w, rect.top() + 5.0),
+                                        Pos2::new(
+                                            rect.right() - 5.0 - badge_right_offset - pill_w,
+                                            rect.top() + 5.0,
+                                        ),
                                         Vec2::new(pill_w, 15.0),
                                     );
                                     painter.rect_filled(
@@ -226,6 +257,46 @@ pub fn draw_bottom_dock(
                                         font,
                                         status_col,
                                     );
+                                }
+                                if let Some(tip) = cancel_tip {
+                                    let cancel_rect = Rect::from_min_size(
+                                        Pos2::new(rect.right() - 5.0 - 15.0, rect.top() + 5.0),
+                                        Vec2::new(15.0, 15.0),
+                                    );
+                                    let cancel_resp = ui
+                                        .interact(
+                                            cancel_rect,
+                                            ui.make_persistent_id(("filmstrip_cancel", i)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(tip);
+                                    cancel_hovered = cancel_resp.hovered();
+                                    cancel_clicked = cancel_resp.clicked();
+                                    let bg_col = if cancel_hovered {
+                                        Color32::from_rgba_unmultiplied(165, 45, 45, 235)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(12, 13, 16, 210)
+                                    };
+                                    let fg_col = if cancel_hovered {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_gray(205)
+                                    };
+                                    painter.rect_filled(
+                                        cancel_rect,
+                                        CornerRadius::same(3),
+                                        bg_col,
+                                    );
+                                    painter.text(
+                                        cancel_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "×",
+                                        FontId::proportional(11.0),
+                                        fg_col,
+                                    );
+                                    if cancel_clicked {
+                                        cancelled_clip_idx = Some(i);
+                                    }
                                 }
 
                                 // Translucent dark bottom footer strip for filename + Graded/Trim indicators
@@ -284,13 +355,17 @@ pub fn draw_bottom_dock(
                                     resp
                                 };
 
-                                if resp.clicked() {
+                                if resp.clicked() && !cancel_clicked && !cancel_hovered {
                                     let mods = ui.input(|inp| inp.modifiers);
                                     clicked_clip = Some((i, mods.ctrl, mods.shift));
                                 }
                             }
                         });
                     });
+
+                if let Some(idx) = cancelled_clip_idx {
+                    state.cancel_clip_export(idx);
+                }
 
                 if let Some((idx, ctrl, shift)) = clicked_clip {
                     if shift && let Some(anchor) = state.active_idx {
